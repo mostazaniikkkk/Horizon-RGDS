@@ -24,6 +24,14 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private native void nativeDocumentResult(int request, int result, String uri);
     private native void nativeDisplayRotationChanged(int rotation);
     private native void nativeInputDevicesChanged();
+    native void nativeTopSurface(android.view.Surface surface, int width, int height);
+    native void nativeTopKey(int device, int code, boolean down);
+    native void nativeTopMotion(int device, float[] axes);
+    native void nativeTopBack();
+    private native void nativeNintendoFace(boolean on);
+
+    private TopScreen topScreen;
+    private boolean started;
 
     public static void cancelFolderCopy() {
         sCancelFolderCopy = true;
@@ -35,6 +43,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
 
     @Override protected void onCreate(android.os.Bundle savedInstanceState) {
         loadGame();
+        nativeNintendoFace("RG DS".equals(android.os.Build.MODEL));
         super.onCreate(savedInstanceState);
         android.view.Window window = getWindow();
         if (window != null) {
@@ -174,6 +183,48 @@ public final class HorizonActivity extends android.app.NativeActivity {
                 });
     }
 
+    @Override protected void onStart() {
+        super.onStart();
+        started = true;
+        updateTopScreen();
+    }
+
+    @Override protected void onStop() {
+        started = false;
+        updateTopScreen();
+        super.onStop();
+    }
+
+    /** Show the game's top window while the app is visible and a second screen exists. */
+    private void updateTopScreen() {
+        android.view.Display wanted = null;
+        if (started && displayManager != null) {
+            android.view.Display own = resolveDisplay();
+            for (android.view.Display d : displayManager.getDisplays(
+                    android.hardware.display.DisplayManager.DISPLAY_CATEGORY_PRESENTATION)) {
+                if (own == null || d.getDisplayId() != own.getDisplayId()) {
+                    wanted = d;
+                    break;
+                }
+            }
+        }
+        if (topScreen != null
+                && (wanted == null
+                        || topScreen.getDisplay().getDisplayId() != wanted.getDisplayId())) {
+            topScreen.dismiss();
+            topScreen = null;
+        }
+        if (topScreen == null && wanted != null) {
+            try {
+                TopScreen screen = new TopScreen(this, wanted);
+                screen.show();
+                topScreen = screen;
+            } catch (android.view.WindowManager.InvalidDisplayException gone) {
+                android.util.Log.w("HorizonActivity", "The top screen went away", gone);
+            }
+        }
+    }
+
     @Override protected void onResume() {
         super.onResume();
         applyPerformanceMode(true);
@@ -189,6 +240,8 @@ public final class HorizonActivity extends android.app.NativeActivity {
     }
 
     @Override protected void onDestroy() {
+        started = false;
+        updateTopScreen();
         unregisterPlatformListeners();
         surfaceHolder = null;
         super.onDestroy();
@@ -259,8 +312,12 @@ public final class HorizonActivity extends android.app.NativeActivity {
                     getSystemService(android.content.Context.DISPLAY_SERVICE);
             if (displayManager != null && displayListener == null) {
                 displayListener = new android.hardware.display.DisplayManager.DisplayListener() {
-                    @Override public void onDisplayAdded(int displayId) {}
-                    @Override public void onDisplayRemoved(int displayId) {}
+                    @Override public void onDisplayAdded(int displayId) {
+                        updateTopScreen();
+                    }
+                    @Override public void onDisplayRemoved(int displayId) {
+                        updateTopScreen();
+                    }
                     @Override public void onDisplayChanged(int displayId) {
                         pushDisplayRotation();
                     }

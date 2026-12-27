@@ -301,7 +301,9 @@ impl Title {
                 vertex.color = vertex.color & 0x00FF_FFFF | a << 24;
             }
         }
-        super::draw_logo(atlas, batch, w);
+        if !crate::dual_screen::active() {
+            super::draw_logo(atlas, batch, w);
+        }
     }
 }
 

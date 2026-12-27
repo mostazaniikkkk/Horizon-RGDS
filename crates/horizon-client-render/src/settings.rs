@@ -849,6 +849,7 @@ pub enum Opt {
     PadToggleSneak,
     PadMoveDeadzone,
     PadLookDeadzone,
+    PadAimAssist,
     PadGlyphs,
     PadMenuNav,
     PadKeyboard,

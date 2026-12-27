@@ -154,6 +154,17 @@ impl Game<'_> {
     /// The minimap shown: a native mod's (`native_minimap`), else a
     /// WebAssembly mod's.
     fn minimap_wanted(&self) -> Option<NativeMinimap> {
+        // The bottom screen's own map takes the image.
+        #[cfg(target_os = "android")]
+        if horizon_client::dual_screen::active() {
+            return self.dual_map().map(|blocks_per_pixel| NativeMinimap {
+                corner: Corner::TopLeft,
+                size: 0.0,
+                blocks_per_pixel,
+                rotate: false,
+                round: false,
+            });
+        }
         if let Some(m) = self.native_minimap_now() {
             return Some(m);
         }
@@ -179,6 +190,10 @@ impl Game<'_> {
         if self.extras.minimap_dim != Some(self.dim) {
             self.extras.minimap.clear();
             self.extras.minimap_dim = Some(self.dim);
+        }
+        #[cfg(target_os = "android")]
+        if !self.dual_map_due() {
+            return;
         }
         let Some(p) = self.player.as_ref() else {
             return;
@@ -218,6 +233,11 @@ impl Game<'_> {
             rgba: self.extras.minimap.image.clone(),
         });
     }
+    /// The minimap has an image to show.
+    #[cfg(target_os = "android")]
+    pub(super) fn minimap_ready(&self) -> bool {
+        !self.extras.minimap.image.is_empty()
+    }
     /// A mod's zoom in effect (`render.set-zoom`): (factor, smooth, turning
     /// scale); none is 1.
     fn zoom_now(&self) -> (f32, bool, f64) {
@@ -250,7 +270,9 @@ impl Game<'_> {
     /// by the caller). The top left corner gives way to the debug screen.
     pub(super) fn draw_extras(&mut self, batch: &mut HudBatch) {
         let mod_panels = self.mods.has_panels();
-        let map = self.minimap_shown();
+        let map = self
+            .minimap_shown()
+            .filter(|_| !horizon_client::dual_screen::active());
         let visible = |corner| !(self.debug && corner == Corner::TopLeft);
         let mut corners = Corners::new(batch.width, batch.height, self.effect_rows_height());
         #[cfg(target_os = "android")]

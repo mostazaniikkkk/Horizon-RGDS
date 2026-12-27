@@ -875,6 +875,23 @@ impl Chat {
         draws.push(GuiDraw::Pop);
         (tooltip, draws)
     }
+    /// The messages still showing without the chat open, newest first, with
+    /// their opacity (the bottom screen wraps them to its own width).
+    pub fn fading(&self, ticks: u64) -> impl Iterator<Item = (&Text, f32)> {
+        self.messages
+            .iter()
+            .map(move |m| (m, time_alpha(ticks, m.added)))
+            .take_while(|(_, alpha)| *alpha > 0.0)
+            .filter(|(m, _)| self.shows(m.source))
+            .map(|(m, alpha)| (&m.content, alpha))
+    }
+    /// Every message, newest first (the bottom screen's chat log).
+    pub fn log(&self) -> impl Iterator<Item = &Text> {
+        self.messages
+            .iter()
+            .filter(|m| self.shows(m.source))
+            .map(|m| &m.content)
+    }
     /// Plain text of the newest messages (for tests and the control socket).
     pub fn recent_lines(&self, n: usize) -> Vec<String> {
         self.messages

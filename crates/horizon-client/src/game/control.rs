@@ -12,6 +12,10 @@ use winit::{event::MouseButton, keyboard::KeyCode};
 
 const HELP: &[&str] = &[
     "sky-order early|late           A/B vanilla sky ordering on supported Android Vulkan devices",
+    "merge on|off                   A/B joining equal block faces, in sections meshed from now on",
+    "latency 1..4                   A/B the frames the RG DS queues for the screen",
+    "g52|hidden|sender on|off      A/B the RG DS's own terrain shader, hidden sections, sending thread",
+    "spikes MS|off                 log what each frame slower than MS spent its time on",
     "terrain-passes single|split    A/B terrain pipelines; split requires a supported backend",
     "static-cutout on|off           A/B skipping unused LOD dithering in proven unfaded cutouts",
     "settled-terrain on|off         A/B specialization for fully visible non-RGSS terrain",
@@ -42,7 +46,7 @@ const HELP: &[&str] = &[
     "options [PAGE]                 open the options (video sound controls keybinds mouse chat accessibility language font packs mods graphics graphics-advanced graphics-hdr)",
     "stats [reset]                  frame-time summary since the last reset",
     "narration                      the narrator's status and the last messages it was asked to say",
-    "bench SECONDS                  reset stats, wait, then reply with the summary",
+    "bench SECONDS [raw]            reset stats, wait, then reply with the summary",
     "fly X1 Y1 Z1 X2 Y2 Z2 SECONDS [PITCH [raw]]  fly the camera along a line at constant speed, then reply with the frame summary (raw: every frame time too)",
     "open WORLD [SEED] [creative]   open or create a world from the title screen",
     "save                           save the world",
@@ -114,11 +118,16 @@ impl Game<'_> {
         }
     }
     pub(super) fn poll_control(&mut self, event_loop: &dyn EventLoopCtl) {
-        if let Some((deadline, reply)) = self.pending_bench.take() {
+        if let Some((deadline, reply, raw)) = self.pending_bench.take() {
             if Instant::now() >= deadline {
-                let _ = reply.send(self.frame_stats.summary().to_string());
+                let mut summary = self.frame_stats.summary();
+                if raw {
+                    summary["frame_ms"] = self.frame_stats.frame_millis().into();
+                    summary["cpu_ms"] = self.frame_stats.cpu_millis().into();
+                }
+                let _ = reply.send(summary.to_string());
             } else {
-                self.pending_bench = Some((deadline, reply));
+                self.pending_bench = Some((deadline, reply, raw));
             }
         }
         horizon_client::widgets::end_frame(self.frames);
@@ -351,6 +360,47 @@ impl Game<'_> {
                     .set_static_cutout(on)?;
                 ok()
             }
+            "spikes" => {
+                self.options.spikes = match arg(1)? {
+                    "off" => None,
+                    ms => Some(ms.parse()?),
+                };
+                horizon_client::spans::enable(self.options.spikes.is_some());
+                ok()
+            }
+            "latency" => {
+                let frames = words
+                    .get(1)
+                    .and_then(|n| n.parse().ok())
+                    .ok_or("latency 1..4")?;
+                let r = self.renderer.as_mut().ok_or("no renderer")?;
+                r.set_console_latency(frames);
+                ok()
+            }
+            "merge" => {
+                horizon_client::mesher::merge::set(match arg(1)? {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("merge on|off".into()),
+                });
+                ok()
+            }
+            "g52" | "hidden" | "sender" => {
+                let on = match arg(1)? {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("g52|hidden|sender on|off".into()),
+                };
+                let r = self.renderer.as_mut().ok_or("no renderer")?;
+                if words[0] == "g52" {
+                    r.set_g52(on)?;
+                } else if words[0] == "sender" {
+                    r.set_sender(on);
+                } else {
+                    r.set_hidden(on);
+                }
+                ok()
+            }
             "terrain-passes" => {
                 let on = match arg(1)? {
                     "single" => false,
@@ -372,6 +422,29 @@ impl Game<'_> {
                     Some(other) => return Err(format!("unknown section cull mode {other}").into()),
                 }
                 Ok(Some(json!({ "ok": true, "cull": r.section_cull() })))
+            }
+            "plant-distance" => {
+                self.settings.horizon.plant_distance = arg(1)?.parse::<u32>()?.min(32);
+                ok()
+            }
+            "mob-detail" => {
+                if let Some(blocks) = words.get(1) {
+                    self.settings.horizon.mob_detail_distance = blocks.parse::<u32>()?.min(128);
+                }
+                Ok(Some(json!({
+                    "ok": true,
+                    "blocks": self.settings.horizon.mob_detail_distance,
+                    "drawn": self.rendered_mobs.get(),
+                    "reused": self.distant_mobs.borrow().reused(),
+                })))
+            }
+            "section-gap" => {
+                if let Some(quads) = words.get(1) {
+                    horizon_client::mesher::set_coalesce_gap(quads.parse()?);
+                }
+                Ok(Some(
+                    json!({ "ok": true, "gap": horizon_client::mesher::coalesce_gap() }),
+                ))
             }
             "section-sides" => {
                 let r = self.renderer.as_mut().ok_or("no renderer")?;
@@ -903,6 +976,7 @@ impl Game<'_> {
                 self.pending_bench = Some((
                     Instant::now() + Duration::from_secs_f64(seconds),
                     reply.clone(),
+                    words.get(2) == Some(&"raw"),
                 ));
                 Ok(None)
             }
@@ -1192,7 +1266,9 @@ impl Game<'_> {
                 "size": [r.config.width, r.config.height],
                 "present_mode": format!("{:?}", r.config.present_mode),
                 "drawn_sections": r.drawn_sections,
+                "hidden_sections": r.hidden_sections,
                 "section_draws": r.section_draws,
+                "section_quads": r.section_quads,
                 "section_draw_calls": r.section_draw_calls,
                 "terrain_pass_draws": r.terrain_pass_draws,
                 "culled_sections": r.culled_sections(),

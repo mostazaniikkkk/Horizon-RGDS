@@ -557,6 +557,23 @@ fn toggle(
     }
 }
 
+/// The settings left out on the RG DS, where the hardware decides them.
+fn console_hidden(category: SettingsCategory) -> &'static [&'static str] {
+    if !horizon_client::dual_screen::console() {
+        return &[];
+    }
+    match category {
+        SettingsCategory::Video => &[
+            "Client resolution scale",
+            "Display aspect ratio",
+            "Screen orientation",
+            "Immersive fullscreen",
+            "Avoid camera cutout / notch",
+        ],
+        SettingsCategory::Launcher => &["Input host mode"],
+        _ => &[],
+    }
+}
 #[allow(clippy::too_many_arguments)]
 fn draw_setting_card(
     ui: &mut Ui,
@@ -818,6 +835,23 @@ enum SettingControl<'a> {
         minus_action: Action,
         plus_action: Action,
     },
+}
+
+/// A two-screen handheld's top screen: the logo and the name.
+fn draw_top_screen(atlas: &HudAtlas, batch: &mut HudBatch) {
+    if !horizon_client::dual_screen::active() {
+        return;
+    }
+    let mut ui = Ui::mobile(atlas, batch, (0.0, 0.0));
+    let (w, h) = (ui.w, ui.h);
+    ui.draw_theme_background(0.0, 0.0, w, h, &horizon_client::ui_theme::active_theme());
+    let size = h * 0.4;
+    ui.horizon_logo((w - size) / 2.0, h * 0.17, size);
+    ui.text_centered(Face::SemiBold, 44.0, w / 2.0, h * 0.62, my3_text(), "Horizon");
+    let version = format!("Minecraft {}", horizon_core::VANILLA_VERSION);
+    ui.text_centered(Face::Medium, 20.0, w / 2.0, h * 0.77, my3_accent(), &version);
+    ui.finish();
+    batch.bottom_at = batch.vertices.len() as u32;
 }
 
 fn page_icon(page: Page) -> Icon {
@@ -1263,6 +1297,7 @@ impl Launcher {
             let prev_cwd = std::env::current_dir().ok();
             let _ = std::env::set_current_dir(&game_home);
             let mut b = HudBatch::new([r.config.width, r.config.height]);
+            draw_top_screen(&gui.atlas, &mut b);
             tc.viewport(r.config.width, r.config.height);
             let profile_name = tc.settings.active_profile.clone();
             horizon_client::touch_ui::draw_hud_editor(tc, &mut b, &gui.atlas, &profile_name, None);
@@ -1276,6 +1311,7 @@ impl Launcher {
         }
 
         let mut b = HudBatch::new([r.config.width, r.config.height]);
+        draw_top_screen(&gui.atlas, &mut b);
         let mut ui = Ui::mobile(&gui.atlas, &mut b, (0.0, 0.0));
         // Keep ui.w and ui.h synchronized with Launcher::ui_density(). When the soft keyboard is
         // active, compute ime_top_dp and bias scroll offsets / modal Y positions instead of shrinking ui.h.
@@ -1304,33 +1340,36 @@ impl Launcher {
         let pill_h = 42.0;
 
         let eq_btn_rect = [(pill_x - 48.0).max(92.0), pill_y, 42.0, pill_h];
-        ui.rounded(
-            eq_btn_rect[0],
-            eq_btn_rect[1],
-            eq_btn_rect[2],
-            eq_btn_rect[3],
-            7.0,
-            my3_surface(),
-        );
-        ui.stroke_rounded(
-            eq_btn_rect[0],
-            eq_btn_rect[1],
-            eq_btn_rect[2],
-            eq_btn_rect[3],
-            7.0,
-            2.0,
-            my3_border(),
-        );
-        ui.icon(
-            Icon::MenuEquals,
-            eq_btn_rect[0] + 12.0,
-            eq_btn_rect[1] + 12.0,
-            18.0,
-            my3_accent(),
-        );
-        self.targets.push((eq_btn_rect, Action::OpenControlEditor));
+        let editor = !horizon_client::dual_screen::console();
+        if editor {
+            ui.rounded(
+                eq_btn_rect[0],
+                eq_btn_rect[1],
+                eq_btn_rect[2],
+                eq_btn_rect[3],
+                7.0,
+                my3_surface(),
+            );
+            ui.stroke_rounded(
+                eq_btn_rect[0],
+                eq_btn_rect[1],
+                eq_btn_rect[2],
+                eq_btn_rect[3],
+                7.0,
+                2.0,
+                my3_border(),
+            );
+            ui.icon(
+                Icon::MenuEquals,
+                eq_btn_rect[0] + 12.0,
+                eq_btn_rect[1] + 12.0,
+                18.0,
+                my3_accent(),
+            );
+            self.targets.push((eq_btn_rect, Action::OpenControlEditor));
+        }
 
-        let brand_w = (eq_btn_rect[0] - 66.0).max(70.0);
+        let brand_w = (if editor { eq_btn_rect[0] } else { pill_x } - 66.0).max(70.0);
         ui.text(Face::SemiBold, 16.0, 54.0, 10.0, my3_text(), "Horizon");
         let version_line = format!("Android {}", crate::backend::VERSION);
         let fitted_version = ui.fit_text(Face::Regular, 11.0, &version_line, brand_w);
@@ -1859,7 +1898,10 @@ impl Launcher {
                         false,
                         Icon::Gamepad,
                     ),
-                ] {
+                ]
+                .into_iter()
+                .take(if horizon_client::dual_screen::console() { 2 } else { 3 })
+                {
                     let cw_chip = (ui.measure(Face::SemiBold, 11.2, lbl) + 36.0)
                         .clamp(96.0, (content_w - 32.0) * 0.46);
                     if chip_x + cw_chip > content_x + content_w - 12.0 {
@@ -5084,7 +5126,11 @@ impl Launcher {
                 (
                     Icon::Monitor,
                     "Video Settings",
-                    "Rendering, resolution and performance",
+                    if horizon_client::dual_screen::console() {
+                        "Rendering, distances and performance"
+                    } else {
+                        "Rendering, resolution and performance"
+                    },
                     Action::SettingsCat(SettingsCategory::Video),
                 ),
                 (
@@ -5096,7 +5142,11 @@ impl Launcher {
                 (
                     Icon::Gamepad,
                     "Controls",
-                    "HUD touch layout, buttons, sensitivity and profiles",
+                    if horizon_client::dual_screen::console() {
+                        "Camera sensitivity, sprint and auto-jump"
+                    } else {
+                        "HUD touch layout, buttons, sensitivity and profiles"
+                    },
                     Action::SettingsCat(SettingsCategory::Controls),
                 ),
                 (
@@ -5276,7 +5326,7 @@ impl Launcher {
         match cat {
             SettingsCategory::Video => {
                 let c = &self.catalog.config;
-                let count = 17;
+                let count = 17 - console_hidden(SettingsCategory::Video).len();
                 let extra_ime = if ime_top_dp.is_some() { 180.0 } else { 0.0 };
                 let max_scroll =
                     (count as f32 * step_y + extra_ime - (list_bottom - list_top)).max(0.0);
@@ -5315,8 +5365,8 @@ impl Launcher {
 
                 let rows: [(&str, &str, SettingControl<'_>); 17] = [
                     (
-                        "DISPLAY, RESOLUTION & RENDERER PIPELINE",
-                        "Hardware GPU backend, 3D resolution scale, refresh rate & display geometry",
+                        "DISPLAY & RENDERER PIPELINE",
+                        "Hardware GPU backend, refresh rate & display",
                         SettingControl::SectionHeader(c.renderer.label(), Icon::Monitor),
                     ),
                     (
@@ -5438,7 +5488,11 @@ impl Launcher {
                     content_w + 4.0,
                     (list_bottom - list_top).max(1.0),
                 ]));
-                for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
+                for (i, (title, sub, ctrl)) in rows
+                    .into_iter()
+                    .filter(|(title, ..)| !console_hidden(cat).contains(title))
+                    .enumerate()
+                {
                     let y = list_top + i as f32 * step_y - self.catalog.scroll;
                     if y + card_h < list_top || y > list_bottom {
                         continue;
@@ -5461,16 +5515,17 @@ impl Launcher {
             }
             SettingsCategory::Launcher => {
                 let c = &self.catalog.config;
-                let count = 12;
+                let count = 12 - console_hidden(cat).len();
                 let extra_ime = if ime_top_dp.is_some() { 180.0 } else { 0.0 };
                 let max_scroll =
                     (count as f32 * step_y + extra_ime - (list_bottom - list_top)).max(0.0);
                 if self.catalog.editing == Some("server")
                     && let Some(ime_y) = ime_top_dp
                 {
-                    let server_y = list_top + 10.0 * step_y - self.catalog.scroll;
+                    let row = 10.0 - console_hidden(cat).len() as f32;
+                    let server_y = list_top + row * step_y - self.catalog.scroll;
                     if server_y + card_h > ime_y - 12.0 {
-                        self.catalog.scroll = (list_top + 10.0 * step_y + card_h - (ime_y - 16.0))
+                        self.catalog.scroll = (list_top + row * step_y + card_h - (ime_y - 16.0))
                             .clamp(0.0, max_scroll);
                     }
                 }
@@ -5580,7 +5635,11 @@ impl Launcher {
                     content_w + 4.0,
                     (list_bottom - list_top).max(1.0),
                 ]));
-                for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
+                for (i, (title, sub, ctrl)) in rows
+                    .into_iter()
+                    .filter(|(title, ..)| !console_hidden(cat).contains(title))
+                    .enumerate()
+                {
                     let y = list_top + i as f32 * step_y - self.catalog.scroll;
                     if y + card_h < list_top || y > list_bottom {
                         continue;
@@ -6146,6 +6205,72 @@ impl Launcher {
                         .push((mid_r, Action::StepGradientMidPos(1)));
                 }
 
+                ui.set_clip(None);
+            }
+            SettingsCategory::Controls if horizon_client::dual_screen::console() => {
+                let mouse_sens = format!("{:.0}%", opts.sensitivity * 200.0);
+                let rows: [(&str, &str, SettingControl<'_>); 4] = [
+                    (
+                        "Camera Sensitivity",
+                        "Base in-game look sensitivity",
+                        SettingControl::Slider {
+                            value_label: &mouse_sens,
+                            fraction: opts.sensitivity.clamp(0.0, 1.0),
+                            minus_action: Action::MouseSensDelta(-0.05),
+                            plus_action: Action::MouseSensDelta(0.05),
+                        },
+                    ),
+                    (
+                        "Invert Y-Axis",
+                        "Inverts vertical camera look direction",
+                        SettingControl::Toggle(
+                            opts.invert_y || touch_cfg.invert_y,
+                            Action::ToggleInvertY,
+                        ),
+                    ),
+                    (
+                        "Toggle Sprint Mode",
+                        "Latch sprint on a single press instead of holding the button",
+                        SettingControl::Toggle(
+                            opts.toggle_sprint || touch_cfg.sprint_toggle,
+                            Action::ToggleSprintLatch,
+                        ),
+                    ),
+                    (
+                        "Auto-Jump",
+                        "Automatically jump when walking up 1-block terrain steps",
+                        SettingControl::Toggle(opts.auto_jump, Action::ToggleAutoJump),
+                    ),
+                ];
+                let max_scroll =
+                    (rows.len() as f32 * step_y - (list_bottom - list_top)).max(0.0);
+                self.catalog.scroll = self.catalog.scroll.clamp(0.0, max_scroll);
+                self.list_view = Some([list_top, list_bottom, max_scroll]);
+                ui.set_clip(Some([
+                    content_x - 2.0,
+                    list_top,
+                    content_w + 4.0,
+                    (list_bottom - list_top).max(1.0),
+                ]));
+                for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
+                    let y = list_top + i as f32 * step_y - self.catalog.scroll;
+                    if y + card_h < list_top || y > list_bottom {
+                        continue;
+                    }
+                    draw_setting_card(
+                        ui,
+                        &mut self.targets,
+                        &mut self.list_targets,
+                        &mut self.anim,
+                        content_x,
+                        y,
+                        content_w,
+                        card_h,
+                        title,
+                        sub,
+                        ctrl,
+                    );
+                }
                 ui.set_clip(None);
             }
             SettingsCategory::Controls => {

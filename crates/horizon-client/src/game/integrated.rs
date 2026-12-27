@@ -410,7 +410,7 @@ impl Game<'_> {
             .name("Server thread".into())
             .spawn(move || {
                 // MinecraftServer.spin's Thread.setPriority(8).
-                horizon_threads::favour_current();
+                horizon_threads::serving_current();
                 let result = serve(
                     &res,
                     pack,

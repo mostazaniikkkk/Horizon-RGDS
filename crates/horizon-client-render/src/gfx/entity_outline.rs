@@ -65,7 +65,7 @@ impl EntityOutline {
                 targets: &[Some(FORMAT.into())],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: crate::pipeline_cache::of(device).as_ref(),
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Entity outline"),
@@ -117,7 +117,7 @@ impl EntityOutline {
                     targets: &[Some(target)],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::pipeline_cache::of(device).as_ref(),
             })
         };
         // BlendFunction.ENTITY_OUTLINE_BLIT over the colour only (write mask 7).

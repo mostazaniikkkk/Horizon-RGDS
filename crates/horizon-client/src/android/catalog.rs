@@ -225,6 +225,13 @@ impl Config {
             config.apply_experimental_to_game(home);
             let _ = config.save(home);
         }
+        if horizon_client::dual_screen::console() {
+            // Each screen at its own 640x480, and the pad: nothing to choose.
+            config.render_scale = Default::default();
+            config.screen.aspect = Default::default();
+            config.orientation = Default::default();
+            config.input_host = Default::default();
+        }
         config.name = truncate_player_name(&config.name);
         config.mod_source = crate::shader_catalog::Origin::Horizon;
         config.theme.sanitize();
@@ -295,7 +302,15 @@ impl Config {
         let game = self.game_home(home);
         let _ = std::fs::create_dir_all(&game);
         let options_path = game.join("options.txt");
+        let first_run = !options_path.exists();
         let mut settings = horizon_client::settings::Settings::load(&options_path);
+        // The RG DS starts at what its Mali-G52 holds near 30 FPS over a forest, both
+        // screens on; the player's own choices stay from then on.
+        if first_run && horizon_client::dual_screen::nintendo_face() {
+            settings.render_distance = 8;
+            settings.clouds = "true".into();
+            settings.cutout_leaves = false;
+        }
         horizon_client::ui_theme::motion::set_game_animations_disabled(
             self.disable_game_animations,
         );
@@ -346,6 +361,9 @@ impl Config {
         settings.horizon.cave_culling = true;
         settings.horizon.entity_culling = true;
         settings.horizon.resolution_scale = self.render_scale.percent().clamp(25, 100);
+        if horizon_client::dual_screen::console() {
+            settings.horizon.upscaling = horizon_client::graphics::Upscaling::Native;
+        }
         match self.renderer {
             RendererMode::OpenGl => {
                 settings.horizon.api = horizon_client::graphics::GraphicsApi::OpenGl;
@@ -457,6 +475,7 @@ impl SettingsCategory {
             Self::Video => "Video Settings",
             Self::Launcher => "Launcher Settings",
             Self::Theme => "Theme Customization",
+            Self::Controls if horizon_client::dual_screen::console() => "Controls",
             Self::Controls => "Controls & HUD Layout",
             Self::Experimental => "Experimental Stuff",
             Self::Diagnostics => "Diagnostics & Logs",

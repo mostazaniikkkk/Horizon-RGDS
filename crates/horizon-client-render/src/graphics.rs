@@ -358,6 +358,12 @@ pub struct Graphics {
     pub far_detail: FarDetail,
     /// Skip sections hidden behind closed ones (vanilla's occlusion graph).
     pub cave_culling: bool,
+    /// Grass, flowers and other crossed plants are drawn this many chunks away; 0 draws all.
+    /// Only where the terrain draws in two passes (Android's Vulkan).
+    pub plant_distance: u32,
+    /// Mobs farther than this many blocks are posed a few times a second instead of every frame;
+    /// they still move smoothly. 0 poses them all every frame.
+    pub mob_detail_distance: u32,
     /// Skip drawing entities hidden behind opaque terrain.
     pub entity_culling: bool,
     /// Meshed sections uploaded per frame; 0 uploads all that are ready.
@@ -427,6 +433,8 @@ impl Default for Graphics {
             lod_distance: 0,
             far_detail: FarDetail::Full,
             cave_culling: true,
+            plant_distance: 0,
+            mob_detail_distance: 0,
             entity_culling: false,
             chunk_updates: 0,
             upload_budget_kib: 0,
@@ -508,6 +516,10 @@ impl Graphics {
                         flag(g.entity_culling)
                     }
                 }
+                "plantDistance" => g.plant_distance = number(g.plant_distance).min(32),
+                "mobDetailDistance" => {
+                    g.mob_detail_distance = number(g.mob_detail_distance).min(128)
+                }
                 "chunkUpdates" => g.chunk_updates = number(g.chunk_updates).min(512),
                 "uploadBudgetKiB" => g.upload_budget_kib = number(g.upload_budget_kib).min(65536),
                 "textureBudgetMiB" => {
@@ -572,11 +584,13 @@ impl Graphics {
     }
     pub fn serialize(&self) -> String {
         format!(
-            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nscreenshotQuality:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiBrightness:{}\nhdrKey:{}\nbatteryMode:{}\nshadowCache:{}\ngraphicsApi:{}\npickedShaderPack:{}\n",
+            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nplantDistance:{}\nmobDetailDistance:{}\nentityCulling:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nscreenshotQuality:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiBrightness:{}\nhdrKey:{}\nbatteryMode:{}\nshadowCache:{}\ngraphicsApi:{}\npickedShaderPack:{}\n",
             self.preset.name(),
             self.lod_distance,
             self.far_detail.name(),
             bool_text(self.cave_culling),
+            self.plant_distance,
+            self.mob_detail_distance,
             bool_text(self.entity_culling),
             self.chunk_updates,
             self.upload_budget_kib,
@@ -743,6 +757,8 @@ mod tests {
             lod_distance: 256,
             far_detail: FarDetail::Reduced,
             cave_culling: false,
+            plant_distance: 4,
+            mob_detail_distance: 16,
             entity_culling: true,
             chunk_updates: 12,
             upload_budget_kib: 4096,

@@ -4,6 +4,7 @@
 //! cardinal shading, tint sources, block offsets; see `lighting`). Fluids
 //! follow `FluidRenderer` (see `fluid`).
 mod fluid;
+pub mod merge;
 mod lighting;
 mod sides;
 use crate::{
@@ -21,7 +22,7 @@ use horizon_world::{
     fluid::{FluidKind, FluidState},
     registry::BlockStateId,
 };
-pub use sides::{Part, Sides, group_parts};
+pub use sides::{Part, Sides, coalesce_gap, group_parts, set_coalesce_gap};
 use std::sync::Arc;
 
 /// An entity, item and effect vertex (the entity pipelines), with a face
@@ -68,8 +69,9 @@ pub struct TerrainVertex {
     /// RGBA8: tint multiplied by directional shade and ambient occlusion.
     pub color: u32,
 }
-/// Fixed-point steps per unit of `TerrainVertex` UVs, which span `[0, 2)`.
-pub const UV_STEPS: f32 = 32768.0;
+/// Fixed-point steps per unit of `TerrainVertex` UVs, which span `[0, 32)`: 1/128 of a
+/// 16-pixel sprite's texel, and room for joined faces (`merge`).
+pub const UV_STEPS: f32 = 2048.0;
 /// Fixed-point steps per block of distant-terrain UVs (`TerrainVertex::tiled`),
 /// which span `[0, 2048)`: merged faces repeat their sprite once per block.
 pub const TILED_UV_STEPS: f32 = 32.0;
@@ -116,7 +118,7 @@ mod vertex_tests {
         let uv = [0.5 + 0.25 * 0.3f32.sin(), 0.5 - 0.25 * 0.3f32.cos()];
         let packed = TerrainVertex::new([0.0; 3], uv, 0, 0, 0).uv();
         for (a, b) in packed.iter().zip(uv) {
-            assert!((a - b).abs() <= 0.5 / 32768.0, "{a} {b}");
+            assert!((a - b).abs() <= 0.5 / super::UV_STEPS, "{a} {b}");
         }
     }
     #[test]
@@ -234,6 +236,8 @@ pub struct SectionMesh {
     /// Blocks that give off light (world position, state id), for the colour of block light
     /// Horizon's shader packs read (`gfx::block_light`).
     pub lights: Vec<([i32; 3], u32)>,
+    /// Boxes of blocks drawn solid, which hide what is behind them (`gfx::hidden`).
+    pub boxes: Vec<crate::gfx::hidden::Solid>,
     /// Sprite layers emitted while building this mesh. Kept distinct before
     /// upload so the renderer does not rescan every terrain vertex.
     pub sprite_layers: Vec<u16>,
@@ -252,6 +256,7 @@ impl Default for SectionMesh {
             visibility: ALL_VISIBLE,
             block_entities: Vec::new(),
             lights: Vec::new(),
+            boxes: Vec::new(),
             sprite_layers: Vec::new(),
             bounds: None,
             keep: false,
@@ -283,6 +288,7 @@ impl SectionMesh {
         self.translucent.clear();
         self.block_entities.clear();
         self.lights.clear();
+        self.boxes.clear();
         self.sprite_layers.clear();
         self.sides = Sides::default();
         self.visibility = ALL_VISIBLE;
@@ -299,6 +305,7 @@ impl SectionMesh {
     /// leave out those facing away from the eye (`sides`).
     pub fn sort_solid(&mut self) {
         self.sides = sides::sort(&mut self.solid);
+        merge::cover_seams(&mut self.solid);
         self.bounds = self.compute_bounds();
     }
 
@@ -1250,7 +1257,28 @@ impl Mesher<'_> {
                 }
             }
         }
+        if merge::on() {
+            merge::faces(&mut out.solid);
+            if merge::one_surface(&out.translucent) {
+                merge::faces(&mut out.translucent);
+            }
+        }
         out.finish_sprite_layers();
+        // Only the RG DS reads them.
+        if !(out.solid.is_empty() && out.translucent.is_empty()) && crate::gfx::hidden::wanted() {
+            let mut solid = [false; 4096];
+            for y in 0..16 {
+                for z in 0..16 {
+                    let row = pi(0, y, z);
+                    for x in 0..16 {
+                        let s = &info[pad.blocks[row + x] as usize];
+                        solid[(y as usize) << 8 | (z as usize) << 4 | x] =
+                            s.solid || (!self.cutout_leaves && s.leaves);
+                    }
+                }
+            }
+            out.boxes = crate::gfx::hidden::boxes(&solid);
+        }
         out
     }
     /// `BlockColors` tint source `index`, or `None` for an untinted (-1) layer.

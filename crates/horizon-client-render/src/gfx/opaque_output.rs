@@ -44,7 +44,7 @@ impl OpaqueOutput {
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
-            cache: None,
+            cache: crate::pipeline_cache::of(device).as_ref(),
         });
         Self { format, pipeline }
     }

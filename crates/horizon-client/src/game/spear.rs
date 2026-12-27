@@ -78,7 +78,7 @@ impl Game<'_> {
 
     /// `Level.clip` with COLLIDER shapes and no fluids: where the segment
     /// first meets a block, if it does (tall grass lets a stab through).
-    fn clip_collider(&self, from: Vec3, to: Vec3) -> Option<Vec3> {
+    pub(super) fn clip_collider(&self, from: Vec3, to: Vec3) -> Option<Vec3> {
         let mut scene = SceneCollisions {
             world: &self.world,
             binding: self.collision,

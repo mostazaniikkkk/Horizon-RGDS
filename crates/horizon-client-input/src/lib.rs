@@ -4,6 +4,7 @@
 //! (`horizon_client::keybinds`, ...).
 #![forbid(unsafe_code)]
 pub mod clipboard;
+pub mod aim_assist;
 pub mod gamepad;
 pub mod input;
 pub mod interaction_input;

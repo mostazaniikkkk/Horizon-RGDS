@@ -30,7 +30,7 @@ const TERRAIN_ATTRIBUTES: [wgpu::VertexAttribute; 5] =
 
 mod entity_source;
 mod terrain_source;
-use terrain_source::terrain_shader;
+use terrain_source::{g52_shader, terrain_shader};
 
 /// entity.wgsl after the OverlayTexture constants it reads.
 fn entity_shader() -> String {
@@ -262,6 +262,8 @@ mod native_post;
 pub mod native_render;
 mod native_shadow;
 mod native_sky;
+pub mod hidden;
+mod sender;
 mod occlusion;
 mod oit;
 mod oit_features;
@@ -445,6 +447,8 @@ struct SectionGpu {
     leaving: Option<std::time::Instant>,
     /// Animated sprite layers present in this section.
     animated_layers: Box<[u16]>,
+    /// Boxes of solid blocks (`hidden`).
+    boxes: Box<[hidden::Solid]>,
 }
 /// Extracts the animated sprite layers present in a section mesh. Meshing
 /// records the distinct layers, so uploading does not rescan every vertex.
@@ -480,6 +484,8 @@ const MAX_OUTLINE_EDGES: u64 = 256;
 /// exploring fits in a few.
 const SECTION_UPLOAD_CHUNK: u64 = 4 << 20;
 pub mod upload_budget;
+#[cfg(target_os = "android")]
+mod top_screen;
 /// Section copies are submitted early past this many staged bytes, which
 /// bounds the staging memory frames that are not drawn can hold.
 const SECTION_COPY_LIMIT: u64 = 64 << 20;
@@ -691,10 +697,23 @@ pub struct Renderer {
     /// this one on the same device: reused, not created again, as a new
     /// surface for the window can come back lost (Wayland on Mesa).
     spare_surface: std::sync::Mutex<Option<wgpu::Surface<'static>>>,
+    /// The top screen of a two-screen handheld (`dual_screen`).
+    #[cfg(target_os = "android")]
+    top: Option<top_screen::TopScreen>,
+    /// The `dual_screen::generation` that `top` was made for.
+    #[cfg(target_os = "android")]
+    top_generation: u64,
     /// The offscreen colour target, sized like `config`.
     offscreen: Option<wgpu::Texture>,
     /// Offscreen submissions still on the GPU: at most two frames run ahead.
     in_flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
+    /// Submits and presents frames off this thread (`sender`), when `sender_on`.
+    sender: Option<sender::Sender>,
+    sender_on: bool,
+    /// Frames the RG DS's swapchain may queue.
+    console_latency: u32,
+    /// How long this frame waited for the last one's sending.
+    sender_wait: std::time::Duration,
     /// Splitscreen: the caller waits for the GPU once every player has submitted
     /// (`wait_in_flight`), so one player's work overlaps the GPU drawing another's.
     pub paced_elsewhere: bool,
@@ -734,6 +753,18 @@ pub struct Renderer {
     static_cutout_on: bool,
     settled_terrain: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     settled_terrain_on: bool,
+    /// The RG DS's own terrain pipelines: opaque, cutout, translucent.
+    g52: Option<[wgpu::RenderPipeline; 3]>,
+    g52_on: bool,
+    /// The pixels nearer sections cover, to leave out those behind (`hidden`).
+    hidden: hidden::Mask,
+    hidden_on: bool,
+    /// The sections in view, nearest first by `hidden::steps`, and the hidden ones.
+    hidden_order: Vec<(u32, u32)>,
+    hidden_out: Vec<bool>,
+    pub hidden_sections: usize,
+    /// Plants farther than this many blocks are not drawn; 0 draws them all.
+    plant_distance: f32,
     /// Android Vulkan only; packs keep their original sky/material ordering.
     late_sky: Option<LateSky>,
     late_sky_on: bool,
@@ -780,6 +811,8 @@ pub struct Renderer {
     /// `RenderPipelines.WATER_MASK`: depth writes only, no colour.
     water_mask_pipeline: wgpu::RenderPipeline,
     cloud_pipeline: wgpu::RenderPipeline,
+    /// The RG DS's clouds, their depths then their colours (clouds.wgsl).
+    merged_clouds: Option<[wgpu::RenderPipeline; 2]>,
     cloud_mesh: crate::clouds::Mesh,
     cloud_buffer: wgpu::Buffer,
     cloud_capacity: u64,
@@ -987,6 +1020,8 @@ pub struct Renderer {
     /// Last frame's section draws (face ranges and translucent sections),
     /// and the draw calls the backend issued for them.
     pub section_draws: usize,
+    /// The quads those hold: opaque, cutout, others, translucent.
+    pub section_quads: [u32; 4],
     pub section_draw_calls: usize,
     pub uploaded_bytes: u64,
     started: Instant,
@@ -1499,6 +1534,20 @@ pub(crate) fn requested_device_features(
     timer | cull | oit_features | (adapter_features & (desktop_only | indirect | shader_pack))
 }
 
+/// The shared atlas takes small writes every tick (animated sprites, the map). The RG DS's
+/// Mali keeps a texture that is only sampled compressed, and seems to make a whole copy of it
+/// for each such write; one that shaders may write is stored plain.
+const ATLAS_USAGE: wgpu::TextureUsages = {
+    let usage = wgpu::TextureUsages::TEXTURE_BINDING
+        .union(wgpu::TextureUsages::COPY_DST)
+        .union(wgpu::TextureUsages::COPY_SRC);
+    if cfg!(target_os = "android") {
+        usage.union(wgpu::TextureUsages::STORAGE_BINDING)
+    } else {
+        usage
+    }
+};
+
 /// Whether terrain section draws should batch via `multi_draw_indexed_indirect`.
 /// On desktop, enabled whenever the device supports `INDIRECT_FIRST_INSTANCE` and
 /// `INDIRECT_EXECUTION`. On Android, enabled on capable Vulkan 1.1+ GPUs (e.g.
@@ -1982,7 +2031,7 @@ async fn open_backend(
         timing::GpuTimer::features(&adapter),
         cull::Cull::features(&adapter),
         oit::features(&adapter),
-    );
+    ) | crate::pipeline_cache::feature(adapter.features());
     let required_limits = if use_compat_profile {
         mobile_compat_limits(&limits, gl)
     } else {
@@ -2045,7 +2094,7 @@ async fn open_backend(
             let compat_desc = wgpu::DeviceDescriptor {
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 label: Some("Horizon device (compat)"),
-                required_features: wgpu::Features::empty(),
+                required_features: crate::pipeline_cache::feature(adapter.features()),
                 required_limits: compat_limits,
                 ..Default::default()
             };
@@ -2055,6 +2104,8 @@ async fn open_backend(
     };
     match opened {
         Ok((device, queue)) => {
+            #[cfg(target_os = "android")]
+            crate::pipeline_cache::open(&device, &info);
             let device_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let lost = device_lost.clone();
             device.set_device_lost_callback(move |reason, message| {
@@ -2378,9 +2429,14 @@ impl Renderer {
         };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Horizon terrain"),
-            source: wgpu::ShaderSource::Wgsl(terrain_shader(
-                adapter.get_info().backend == wgpu::Backend::Gl,
-            )),
+            source: wgpu::ShaderSource::Wgsl(
+                if cfg!(target_os = "android") && adapter.get_info().backend == wgpu::Backend::Vulkan
+                {
+                    g52_shader().into()
+                } else {
+                    terrain_shader(adapter.get_info().backend == wgpu::Backend::Gl)
+                },
+            ),
         });
         let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
             binding,
@@ -2546,7 +2602,7 @@ impl Renderer {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::pipeline_cache::of(&device).as_ref(),
             })
         };
         let pipeline_in = |layout: &wgpu::PipelineLayout,
@@ -2708,6 +2764,35 @@ impl Renderer {
             }
         });
         crate::mesher::group_parts(opaque_terrain.is_some());
+        // The RG DS's own terrain: opaque, cutout, translucent (terrain_g52.wgsl).
+        let g52 = opaque_terrain.as_ref().and_then(|_| {
+            let checks = GpuChecks::push(&device);
+            let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+            let make = |label, fragment, blend| {
+                pipeline(
+                    label,
+                    "vs_g52",
+                    fragment,
+                    &terrain_buffers,
+                    tri,
+                    Some(wgpu::Face::Back),
+                    true,
+                    true,
+                    blend,
+                )
+            };
+            let own = [
+                make("RG DS opaque terrain", "fs_g52_opaque", None),
+                make("RG DS cutout terrain", "fs_g52_cutout", None),
+                make("RG DS translucent terrain", "fs_g52_translucent", Some(alpha_blend)),
+            ];
+            if let Some(error) = pollster::block_on(internal.pop()).or(checks.pop()) {
+                log::warn!("RG DS terrain unavailable; retaining the general one: {error}");
+                None
+            } else {
+                Some(own)
+            }
+        });
         // The water mirror's camera sees the world from the other side of the plane, which
         // flips the winding: its solid terrain culls the front.
         let solid_mirror = pipeline(
@@ -3046,9 +3131,7 @@ impl Renderer {
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 // COPY_SRC: a shader pack's weather copies the rain and snow sprites out.
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::COPY_SRC,
+                usage: ATLAS_USAGE,
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
@@ -3376,7 +3459,7 @@ impl Renderer {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::pipeline_cache::of(&device).as_ref(),
             })
         };
         let entity_pipeline = |label, cull_mode, depth_write, compare, bias, blend, clouds| {
@@ -3464,6 +3547,50 @@ impl Renderer {
             alpha_blend,
             true,
         );
+        // Not asked of `console()`: it may not know yet when the first renderer is made.
+        let merged_clouds = cfg!(target_os = "android").then(|| {
+            let shader = device.create_shader_module(wgpu::include_wgsl!("clouds.wgsl"));
+            [
+                ("fs_depth", true, wgpu::ColorWrites::empty()),
+                ("fs_cloud", false, wgpu::ColorWrites::ALL),
+            ]
+            .map(|(fragment, depth_write, write_mask)| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("Merged clouds"),
+                    layout: Some(&cloud_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_cloud"),
+                        compilation_options: Default::default(),
+                        buffers: &entity_vertex,
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        cull_mode: Some(wgpu::Face::Back),
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(depth_write),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(fragment),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: config.format.remove_srgb_suffix(),
+                            blend: Some(alpha_blend),
+                            write_mask,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: crate::pipeline_cache::of(&device).as_ref(),
+                })
+            })
+        });
         // RenderPipelines.TEXT_SEE_THROUGH: translucent, no depth test or
         // writes, culled like every world text pipeline (TEXT_SNIPPET keeps
         // RenderPipeline.Builder's default): a name tag or text display hides
@@ -3546,6 +3673,7 @@ impl Renderer {
             }),
         ];
         // BlendFunction.LIGHTNING: src alpha, one; no depth writes.
+        let pipeline_cache = crate::pipeline_cache::of(&device);
         let additive_descriptor = wgpu::RenderPipelineDescriptor {
             label: Some("Additive entities"),
             layout: Some(&entity_layout),
@@ -3589,7 +3717,7 @@ impl Renderer {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache.as_ref(),
         };
         let additive_pipeline = device.create_render_pipeline(&additive_descriptor);
         // HDR output's mark on lightning bolts: fs_hdr_mark over the bolts' own vertex layout,
@@ -3624,6 +3752,7 @@ impl Renderer {
             },
             ..additive_descriptor
         });
+        let pipeline_cache = crate::pipeline_cache::of(&device);
         let celestial_descriptor = wgpu::RenderPipelineDescriptor {
             label: Some("Celestial bodies"),
             layout: Some(&entity_layout),
@@ -3671,7 +3800,7 @@ impl Renderer {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache.as_ref(),
         };
         let celestial_pipeline = device.create_render_pipeline(&celestial_descriptor);
         let mut late_sky = opaque_terrain.as_ref().and_then(|_| {
@@ -3890,7 +4019,7 @@ impl Renderer {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: crate::pipeline_cache::of(&device).as_ref(),
         });
         let screen_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Horizon screen effects"),
@@ -3957,7 +4086,7 @@ impl Renderer {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::pipeline_cache::of(&device).as_ref(),
             })
         });
         let screen_capacity = 64;
@@ -4132,6 +4261,10 @@ impl Renderer {
             spare_surface: std::sync::Mutex::new(None),
             offscreen,
             in_flight: std::collections::VecDeque::new(),
+            sender: None,
+            sender_on: true,
+            console_latency: 3,
+            sender_wait: std::time::Duration::ZERO,
             paced_elsewhere: false,
             first_frame: if previous.is_none() {
                 FirstFrame::Acquire
@@ -4157,6 +4290,14 @@ impl Renderer {
             static_cutout_on: true,
             settled_terrain,
             settled_terrain_on: true,
+            g52,
+            g52_on: true,
+            hidden: hidden::Mask::new(0, 0),
+            hidden_on: true,
+            hidden_order: Vec::new(),
+            hidden_out: Vec::new(),
+            hidden_sections: 0,
+            plant_distance: 0.0,
             late_sky,
             late_sky_on: true,
             terrain_pass_draws: None,
@@ -4189,6 +4330,7 @@ impl Renderer {
             translucent_item_pipeline,
             water_mask_pipeline,
             cloud_pipeline,
+            merged_clouds,
             cloud_mesh: Default::default(),
             cloud_buffer,
             cloud_capacity: 4,
@@ -4300,6 +4442,10 @@ impl Renderer {
             opaque_output: None,
             #[cfg(target_os = "android")]
             startup,
+            #[cfg(target_os = "android")]
+            top: None,
+            #[cfg(target_os = "android")]
+            top_generation: 0,
             hdr: None,
             emission_stats,
             hdr_output,
@@ -4323,6 +4469,7 @@ impl Renderer {
             surface_extent: std::sync::atomic::AtomicU64::new(surface_extent),
             drawn_sections: 0,
             section_draws: 0,
+            section_quads: [0; 4],
             section_draw_calls: 0,
             uploaded_bytes: 0,
             started: Instant::now(),
@@ -4407,6 +4554,8 @@ impl Renderer {
     }
     /// Only the event thread transfers/configures the live Android surface.
     pub fn activate_replacement(&mut self, previous: &mut Self) -> Result<()> {
+        self.settle();
+        previous.settle();
         if previous.suspended {
             return Err("cannot attach a renderer while the window is suspended".into());
         }
@@ -4432,6 +4581,9 @@ impl Renderer {
     }
     /// Set the live surface aside for a replacement on the same device.
     pub fn release_surface(&mut self) {
+        self.settle();
+        #[cfg(target_os = "android")]
+        self.drop_top();
         *self
             .spare_surface
             .get_mut()
@@ -4441,9 +4593,12 @@ impl Renderer {
     /// be reused for an in-process renderer handoff, but never after suspension.
     #[cfg(target_os = "android")]
     pub fn suspend_surface(&mut self) {
+        self.settle();
         self.suspended = true;
+        crate::pipeline_cache::save(true);
         self.in_flight.clear();
         let _ = self.device.poll(wgpu::PollType::Poll);
+        self.drop_top();
         self.surface = None;
         self.spare_surface
             .get_mut()
@@ -4452,6 +4607,7 @@ impl Renderer {
     }
     /// Reattach a window after surface loss or a failed renderer replacement.
     pub fn recreate_surface(&mut self) -> Result<()> {
+        self.settle();
         if self.offscreen.is_some() {
             return Ok(());
         }
@@ -4519,6 +4675,7 @@ impl Renderer {
         atlas: &crate::hud::HudAtlas,
         panorama_faces: &panorama::Faces,
     ) -> Result<()> {
+        self.settle();
         let limit = self.device.limits().max_texture_dimension_2d;
         if atlas.width.max(atlas.height) > limit {
             return Err(format!(
@@ -4541,9 +4698,7 @@ impl Renderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::COPY_SRC,
+                usage: ATLAS_USAGE,
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
@@ -4613,6 +4768,7 @@ impl Renderer {
             &glint_sampler,
         )?;
         hud.atlas_texture = Some(atlas_tex);
+        self.weather.forget_sprites();
         hud.sprite_animations = atlas
             .sprite_animations
             .iter()
@@ -4732,6 +4888,7 @@ impl Renderer {
         forcefield: (&[u8], u32),
         prepared: Option<PreparedTextures>,
     ) -> Result<()> {
+        self.settle();
         let split = check_layers(&self.adapter, layers)?;
         let prepared = match prepared {
             Some(prepared) => prepared.resplit(layers, split),
@@ -4955,6 +5112,11 @@ impl Renderer {
             })
             .create_view(&Default::default())
     }
+    /// Developer A/B control.
+    pub fn set_console_latency(&mut self, frames: u32) {
+        self.console_latency = frames.clamp(1, 4);
+        self.set_present_mode(true, crate::graphics::PresentMode::Fifo);
+    }
     /// VSync on presents with Fifo, capped to the display's refresh rate in a
     /// window and in fullscreen alike; Horizon's present-mode setting applies
     /// only with VSync off (`window::chosen_present_mode`).
@@ -4983,6 +5145,13 @@ impl Renderer {
             _ => wgpu::PresentMode::Fifo,
         };
         let desired_latency = if vsync { 2 } else { 3 };
+        // The RG DS's compositor shows an unsynchronized frame up to two refreshes late:
+        // 40 drawn a second reached the screen as 25, half of them lasting 50 ms.
+        let (mode, desired_latency) = if crate::dual_screen::console() {
+            (wgpu::PresentMode::Fifo, self.console_latency)
+        } else {
+            (mode, desired_latency)
+        };
         if self.config.present_mode != mode
             || self.config.desired_maximum_frame_latency != desired_latency
         {
@@ -4998,6 +5167,7 @@ impl Renderer {
     /// Follows the window to `width` x `height`. A size the swapchain can't take
     /// ([`drawable_size`]) keeps the last one and draws nothing until the next.
     pub fn resize(&mut self, width: u32, height: u32) {
+        self.settle();
         let max = self.device.limits().max_texture_dimension_2d;
         #[cfg(target_os = "android")]
         if self.surface.is_none() && self.offscreen.is_none() {
@@ -5117,6 +5287,16 @@ impl Renderer {
         self.settled_terrain_on = on;
         Ok(())
     }
+    pub fn set_g52(&mut self, on: bool) -> Result<()> {
+        if on && self.g52.is_none() {
+            return Err("RG DS terrain unavailable".into());
+        }
+        self.g52_on = on;
+        Ok(())
+    }
+    pub fn set_hidden(&mut self, on: bool) {
+        self.hidden_on = on;
+    }
     pub fn set_opaque_terrain(&mut self, on: bool) -> Result<()> {
         if on && self.opaque_terrain.is_none() {
             return Err("split opaque terrain is unavailable on this backend".into());
@@ -5136,6 +5316,10 @@ impl Renderer {
     /// `water_plane`.
     pub fn wants_water_plane(&self) -> bool {
         self.native.as_ref().is_some_and(|n| n.frame.reflects)
+    }
+    /// Leaves out the plants of sections farther than `chunks` chunks (`Graphics::plant_distance`).
+    pub fn set_plant_distance(&mut self, chunks: u32) {
+        self.plant_distance = chunks as f32 * 16.0;
     }
     /// Whether solid quads facing away from the eye are left out.
     pub fn section_sides(&self) -> bool {
@@ -5303,6 +5487,7 @@ impl Renderer {
         if self.section_copy_bytes >= SECTION_COPY_LIMIT
             && let Some(copies) = self.take_section_copies()
         {
+            self.settle();
             crate::spans::time("upload_submit", || self.queue.submit([copies]));
         }
         let animated_layers =
@@ -5330,6 +5515,7 @@ impl Renderer {
             fading: None,
             leaving: None,
             animated_layers,
+            boxes: mesh.boxes.as_slice().into(),
         })
     }
     /// The section copies recorded since the last submission, closed.
@@ -5392,6 +5578,68 @@ impl Renderer {
         {
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
         }
+    }
+    /// Drops from `visible` the sections nearer solid blocks cover whole.
+    fn leave_out_hidden(
+        &mut self,
+        view_proj: &Mat4,
+        eye: Vec3,
+        visible: &mut Vec<resident::Visible>,
+    ) {
+        let [width, height] = self.world_render_size().map(|v| v as usize);
+        if !self.hidden.fits(width, height) {
+            self.hidden = hidden::Mask::new(width, height);
+        }
+        self.hidden.clear();
+        self.hidden_order.clear();
+        self.hidden_order.extend(
+            visible
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (hidden::steps(eye, Vec3::from(v.origin)), i as u32)),
+        );
+        self.hidden_order.sort_unstable();
+        self.hidden_out.clear();
+        self.hidden_out.resize(visible.len(), false);
+        for &(_, i) in &self.hidden_order {
+            let v = &visible[i as usize];
+            let origin = Vec3::from(v.origin);
+            let [min, max] = self
+                .sections
+                .bounds_of(v.slot)
+                .unwrap_or([Vec3::splat(-0.5), Vec3::splat(16.5)]);
+            if self
+                .hidden
+                .hides(view_proj, eye, [origin + min, origin + max])
+            {
+                self.hidden_out[i as usize] = true;
+                continue;
+            }
+            // Far boxes cover few pixels: only the largest ones (they come first) pay there.
+            let far = (origin + Vec3::splat(8.0) - eye).abs().max_element();
+            let kept = if far < 40.0 {
+                16
+            } else if far < 72.0 {
+                8
+            } else {
+                4
+            };
+            for b in self.sections.get(v.slot).boxes.iter().take(kept) {
+                let [x0, y0, z0, x1, y1, z1] = b.map(f32::from);
+                self.hidden.cover(
+                    view_proj,
+                    eye,
+                    [
+                        origin + Vec3::new(x0, y0, z0),
+                        origin + Vec3::new(x1, y1, z1),
+                    ],
+                );
+            }
+        }
+        let before = visible.len();
+        let mut out = self.hidden_out.iter();
+        visible.retain(|_| !out.next().expect("one per section"));
+        self.hidden_sections = before - visible.len();
     }
     fn release_section(&mut self, key: SectionKey) {
         if let Some(s) = self.sections.remove(key) {
@@ -5687,6 +5935,7 @@ impl Renderer {
     /// Configures the window surface again, updating `surface_unconfigured` and
     /// `surface_extent`. Returns `true` when the surface is configured and ready to acquire.
     fn configure_surface(&mut self) -> bool {
+        self.settle();
         let Some(surface) = &self.surface else {
             return false;
         };
@@ -5808,6 +6057,7 @@ impl Renderer {
         ui: f32,
         marker: &std::path::Path,
     ) {
+        self.settle();
         let output = self.hdr_output.filter(|_| on && self.surface.is_some());
         if output.is_some() != self.hdr.is_some() {
             // If the game dies before HDR output shows a frame, the marker is still there at
@@ -5858,6 +6108,7 @@ impl Renderer {
     /// Measures which pixels of each block sprite may shine (`hdr_stats`), at the current
     /// masks. Only with HDR output on: without it the frame's alpha is never read.
     pub fn measure_emission(&mut self) {
+        self.settle();
         if let Some(hdr) = &self.hdr {
             let views = sprite_views(&self.sprite_textures, &self.sprite_unused, None);
             self.emission_stats
@@ -5899,6 +6150,7 @@ impl Renderer {
         pack: Option<horizon_shaders::Post>,
         block_ids: &[i32],
     ) -> Option<(Vec<String>, Vec<String>)> {
+        self.settle();
         if pack.is_none() {
             self.pack_atlas = None;
         }
@@ -6017,6 +6269,7 @@ impl Renderer {
             block_light::LightTable,
         )>,
     ) -> std::result::Result<Vec<String>, String> {
+        self.settle();
         let Some((report, constants, sprite_tags, sprite_materials, lights)) = pack else {
             self.native = None;
             return Ok(Vec::new());
@@ -6078,6 +6331,7 @@ impl Renderer {
     }
 
     fn pack_terrain_inputs(&mut self) -> Option<horizon_shaders::GbuffersInputs> {
+        self.settle();
         if self.pack_atlas.is_none() {
             let mut encoder = self.device.create_command_encoder(&Default::default());
             let layers = self
@@ -6348,6 +6602,9 @@ impl Renderer {
         }
     }
     pub fn render(&mut self, frame: &Frame) -> Result<bool> {
+        let sent = Instant::now();
+        crate::spans::time("wait_sender", || self.settle());
+        self.sender_wait = sent.elapsed();
         let scaled = self.screenshot_size();
         let rendered = match scaled {
             Some(size) => self.draw_scaled_frame(frame, size),
@@ -6464,13 +6721,16 @@ impl Renderer {
             };
             while self.in_flight.len() > max_in_flight {
                 let index = self.in_flight.pop_front();
-                let _ = self.device.poll(wgpu::PollType::Wait {
-                    submission_index: index,
-                    timeout: Some(std::time::Duration::from_millis(8)),
+                let _ = crate::spans::time("wait_gpu", || {
+                    self.device.poll(wgpu::PollType::Wait {
+                        submission_index: index,
+                        timeout: Some(std::time::Duration::from_millis(8)),
+                    })
                 });
             }
         }
         let started = Instant::now();
+        crate::pipeline_cache::save(false);
         if self.first_frame == FirstFrame::Acquire {
             // Once: a minimized window acquires nothing for a while.
             startup_step(format_args!("acquiring the first frame"));
@@ -6487,8 +6747,32 @@ impl Renderer {
             }
         }
         let acquire = Instant::now();
-        let acquired = self.surface.as_ref().map(|s| s.get_current_texture());
-        self.last_wait = acquire.elapsed();
+        #[cfg(target_os = "android")]
+        let top_frame = match crate::spans::time("wait_top", || self.acquire_top()) {
+            top_screen::Acquired::Frame(frame) => Some(frame),
+            top_screen::Acquired::Skip => return Ok(false),
+            top_screen::Acquired::None => None,
+        };
+        #[cfg(target_os = "android")]
+        let dual = top_frame.is_some();
+        #[cfg(not(target_os = "android"))]
+        let dual = false;
+        // The bottom panel keeps its last frame until something on it changes.
+        #[cfg(target_os = "android")]
+        let panel_hash = dual.then(|| top_screen::panel_hash(frame.hud));
+        #[cfg(target_os = "android")]
+        let panel_kept = self
+            .top
+            .as_ref()
+            .is_some_and(|top| dual && top.panel_kept(panel_hash, frame.hud));
+        #[cfg(not(target_os = "android"))]
+        let panel_kept = false;
+        let acquired = self
+            .surface
+            .as_ref()
+            .filter(|_| !panel_kept)
+            .map(|s| crate::spans::time("wait_panel", || s.get_current_texture()));
+        self.last_wait = acquire.elapsed() + std::mem::take(&mut self.sender_wait);
         let (surface_frame, reconfigure) = match acquired {
             None => (None, false),
             Some(wgpu::CurrentSurfaceTexture::Success(f)) => (Some(f), false),
@@ -6535,6 +6819,18 @@ impl Renderer {
         if surface_frame.is_some() {
             self.acquire_validation_failures = 0;
         }
+        // With two screens the world's target is the top one, and the window's own
+        // frame takes the HUD's bottom part at the end.
+        #[cfg(target_os = "android")]
+        let (panel_frame, surface_frame, reconfigure) = match top_frame {
+            Some(top) => {
+                if reconfigure {
+                    self.surface_unconfigured = true;
+                }
+                (surface_frame, Some(top), false)
+            }
+            None => (None, surface_frame, reconfigure),
+        };
         let size = [self.config.width, self.config.height];
         #[cfg(target_os = "android")]
         let scaled_presentation = surface_frame.as_ref().is_some_and(|f| {
@@ -6585,7 +6881,8 @@ impl Renderer {
                 })
         });
         let menu_blur = frame.menu_blur.filter(|radius| {
-            (*radius > 0.0 || frame.menu_blur_cache)
+            !dual
+                && (*radius > 0.0 || frame.menu_blur_cache)
                 && self.config.usage.contains(wgpu::TextureUsages::COPY_SRC)
         });
         if menu_blur.is_none() {
@@ -6926,6 +7223,23 @@ impl Renderer {
                 &mut visible,
             )
         });
+        // Not where fading far terrain, a mirror or a shader pack also draws the list.
+        self.hidden_sections = 0;
+        if self.hidden_on
+            && crate::dual_screen::console()
+            && !frame.title
+            && culling
+            && mirror.is_none()
+            && self.lods.is_empty()
+            && self.lod_leaving.is_empty()
+            && self.native.is_none()
+            && self.pack_post.is_none()
+            && let Some(eye) = projection_center(cull_proj)
+        {
+            crate::spans::time("hidden", || {
+                self.leave_out_hidden(&cull_proj, eye, &mut visible)
+            });
+        }
         let now = std::time::Instant::now();
         let mut visible_lods = std::mem::take(&mut self.visible_lods);
         visible_lods.clear();
@@ -7149,6 +7463,15 @@ impl Renderer {
             // The bare section UV step encodes fully visible, ordinary terrain.
             // Upload fades, LOD instances and other encodings keep the general path.
             && self.origins.iter().all(|origin| origin[3] == 1.0 / crate::mesher::UV_STEPS);
+        let g52_terrain = self.g52_on
+            && self.g52.is_some()
+            && split_terrain
+            && self.hdr.is_none()
+            && self.texture_filtering != 1
+            && frame.colored_lights.is_empty()
+            && frame.emissive_layers.is_empty()
+            // Negative origins are far terrain's crossfades.
+            && self.origins.iter().all(|origin| origin[3] >= 0.0);
         let mut opaque_draws = 0u32;
         let mut cutout_end = 0u32;
         if split_terrain {
@@ -7167,6 +7490,13 @@ impl Renderer {
                     };
                     let start = self.draws.len();
                     let local_eye = eye.map(|eye| eye - Vec3::from(v.origin));
+                    // From the section's nearest point, so none goes missing closer.
+                    let plants = self.plant_distance == 0.0
+                        || local_eye.is_none_or(|eye| {
+                            let nearest = eye.clamp(Vec3::ZERO, Vec3::splat(16.0));
+                            eye.distance_squared(nearest)
+                                < self.plant_distance * self.plant_distance
+                        });
                     let mut draw = |first, quads| {
                         self.draws.push([
                             quads * 6,
@@ -7182,6 +7512,7 @@ impl Renderer {
                             eye.to_array(),
                             mirror_low.map_or(eye.y, |y| (y - v.origin[1]).min(eye.y)),
                             wanted,
+                            plants,
                             &mut draw,
                         ),
                         None => section.sides.every(wanted, &mut draw),
@@ -7389,6 +7720,17 @@ impl Renderer {
         self.translucency_cursor += budget;
         let translucent_draws = self.draws.len() as u32 - solid_draws;
         self.section_draws = self.draws.len();
+        let quads = |from: u32, to: u32| {
+            let indices = self.draws[from as usize..to as usize].iter().map(|d| d[0]);
+            indices.sum::<u32>() / 6
+        };
+        let cutouts = cutout_end.max(opaque_draws);
+        self.section_quads = [
+            quads(0, opaque_draws),
+            quads(opaque_draws, cutouts),
+            quads(cutouts, solid_draws),
+            quads(solid_draws, self.draws.len() as u32),
+        ];
         // The shadow camera's sections after the camera's: quads that can face the light, then
         // translucent ones (in their last sorted order; depth decides there).
         let shadow_first = self.draws.len() as u32;
@@ -7522,6 +7864,7 @@ impl Renderer {
             &mut self.uploads,
             frame.weather,
             frame.weather_time,
+            self.hud.atlas_texture.as_ref(),
         );
         let outline_edges = frame.outline.len().min(MAX_OUTLINE_EDGES as usize);
         if outline_edges > 0 {
@@ -7599,9 +7942,17 @@ impl Renderer {
         // both draw ends: the shadows, particles and items count back from it.
         let base_quads = world_quads - oit_entity_quads;
         let native_clouds = self.native.as_ref().is_none_or(|n| n.vanilla_clouds);
+        let merge_clouds = self.merged_clouds.is_some()
+            && !oit_on
+            && self.pack_post.as_ref().is_none_or(|p| p.1.is_none());
         let cloud_quads = if let Some(input) = frame.clouds.as_ref().filter(|_| native_clouds) {
-            let (rebuilt, uniform) =
-                crate::spans::time("clouds", || self.cloud_mesh.prepare(input));
+            let (rebuilt, uniform) = crate::spans::time("clouds", || {
+                if merge_clouds {
+                    self.cloud_mesh.prepare_ahead(input)
+                } else {
+                    self.cloud_mesh.prepare_with(input, false)
+                }
+            });
             let vertices = self.cloud_mesh.vertices.len() as u64;
             if rebuilt && vertices > 0 {
                 if vertices > self.cloud_capacity {
@@ -8268,7 +8619,12 @@ impl Renderer {
             cutout_end - opaque_draws,
             solid_draws - cutout_end,
         ]);
-        let translucent_pipeline = material.map_or(&self.translucent, |(m, _)| &m.translucent);
+        let g52 = self.g52.as_ref().filter(|_| g52_terrain && material.is_none());
+        let translucent_pipeline = match (material, g52) {
+            (Some((m, _)), _) => &m.translucent,
+            (None, Some(own)) => &own[2],
+            (None, None) => &self.translucent,
+        };
         let pack_flat = material.and_then(|(m, _)| m.flat.as_ref());
         // A material stage's translucent pass reads a copy of the depth the solid terrain
         // left: it is stored across the pass that ends before the copy.
@@ -8448,7 +8804,9 @@ impl Renderer {
                                 && material.is_none()
                                 && let Some((opaque, cutout)) = &self.opaque_terrain
                             {
-                                let (opaque, settled_cutout) = if settled_terrain {
+                                let (opaque, settled_cutout) = if let Some(own) = g52 {
+                                    (&own[0], Some(&own[1]))
+                                } else if settled_terrain {
                                     self.settled_terrain
                                         .as_ref()
                                         .map(|(a, b)| (a, Some(b)))
@@ -8474,7 +8832,7 @@ impl Renderer {
                                     opaque_draws,
                                     cutout_end - opaque_draws,
                                 );
-                                pass.set_pipeline(solid_pipeline);
+                                pass.set_pipeline(g52.map_or(solid_pipeline, |own| &own[1]));
                                 self.draw_sections(
                                     &mut pass,
                                     &self.indirect,
@@ -8945,11 +9303,14 @@ impl Renderer {
                 );
             }
             if cloud_quads > 0 && !pack_draws_clouds && !oit_on {
-                pass.set_pipeline(&self.cloud_pipeline);
                 pass.set_bind_group(0, &self.entity_group, &[]);
                 pass.set_bind_group(1, &self.cloud_group, &[]);
                 pass.set_vertex_buffer(0, self.cloud_buffer.slice(..));
-                pass.draw_indexed(0..cloud_quads * 6, 0, 0..1);
+                let merged = self.merged_clouds.as_ref().filter(|_| merge_clouds);
+                for pipeline in merged.map_or(std::slice::from_ref(&self.cloud_pipeline), |p| p) {
+                    pass.set_pipeline(pipeline);
+                    pass.draw_indexed(0..cloud_quads * 6, 0, 0..1);
+                }
             }
             // LevelRenderer.executeClassicTransparency: weather after translucent
             // terrain and clouds, so the water behind the rain is drawn first.
@@ -8960,8 +9321,10 @@ impl Renderer {
                     .as_ref()
                     .filter(|_| !frame.title)
                     .and_then(|n| Some((n.weather.as_ref()?, &n.frame.group)));
+                // The colored lights reach the rain only in the general shader.
+                let g52 = self.g52_on && frame.colored_lights.is_empty();
                 self.weather
-                    .draw(&mut pass, &self.entity_group, native_weather);
+                    .draw(&mut pass, &self.entity_group, native_weather, g52);
                 pass.set_bind_group(0, &self.group, &[]);
             }
             // LevelRenderer: the world border after translucent terrain and weather.
@@ -9288,6 +9651,11 @@ impl Renderer {
             pass.draw(0..4, first..first + crosshair);
         }
         let blur_at = menu_blur.map_or(0, |_| frame.hud.blur_at);
+        let hud_end = if dual {
+            frame.hud.bottom_at
+        } else {
+            frame.hud.vertices.len() as u32
+        };
         self.hud.draw_range(
             &mut encoder,
             &view_target,
@@ -9317,8 +9685,24 @@ impl Renderer {
             &self.depth,
             frame.hud,
             [self.config.width, self.config.height],
-            blur_at..frame.hud.vertices.len() as u32,
+            blur_at..hud_end,
         );
+        #[cfg(target_os = "android")]
+        if let Some(panel) = &panel_frame {
+            let panel_view = panel.texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(self.config.format.remove_srgb_suffix()),
+                ..Default::default()
+            });
+            top_screen::clear_panel(&mut encoder, &panel_view);
+            self.hud.draw_range(
+                &mut encoder,
+                &panel_view,
+                &self.depth,
+                frame.hud,
+                [self.config.width, self.config.height],
+                hud_end..frame.hud.vertices.len() as u32,
+            );
+        }
         if culling && let Some(cull) = &mut self.cull {
             cull.end(&self.device, &mut encoder);
         }
@@ -9382,8 +9766,42 @@ impl Renderer {
                 let size = [self.config.width, self.config.height];
                 Some(copy_frame(&self.device, &mut encoder, &texture, size))
             });
-        let commands = crate::spans::time("encode", || encoder.finish());
         let first_frame = self.first_frame == FirstFrame::Submit;
+        // An ordinary frame on the RG DS: nothing after the submission needs it here.
+        #[cfg(target_os = "android")]
+        let (encoder, surface_frame, panel_frame) = if self.sender_on
+            && crate::dual_screen::console()
+            && surface_frame.is_some()
+            && !first_frame
+            && !reconfigure
+            && readback.is_none()
+            && checks.is_none()
+            && self.startup.is_none()
+            && self.cull.is_none()
+            && self.gpu_timer.is_none()
+            && self.gpu_stages.is_none()
+            && self.hdr.is_none()
+            && self.pack_post.is_none()
+            && self.native.is_none()
+        {
+            let panel = panel_frame.is_some();
+            match self.send(encoder, [surface_frame, panel_frame]) {
+                Ok(()) => {
+                    if panel && let Some(top) = &mut self.top {
+                        top.panel_drawn(panel_hash);
+                    }
+                    self.last_encode = started.elapsed().saturating_sub(self.last_wait);
+                    self.visible = visible;
+                    self.visible_lods = visible_lods;
+                    self.shadow_visible = shadow_visible;
+                    return Ok(true);
+                }
+                Err((encoder, [surface, panel])) => (encoder, surface, panel),
+            }
+        } else {
+            (encoder, surface_frame, panel_frame)
+        };
+        let commands = crate::spans::time("encode", || encoder.finish());
         if first_frame {
             startup_step(format_args!("submitting the first frame"));
             self.first_frame = FirstFrame::Drawn;
@@ -9451,7 +9869,14 @@ impl Renderer {
             }
             #[cfg(target_os = "android")]
             self.in_flight.push_back(submission);
-            self.queue.present(surface_frame);
+            crate::spans::time("present", || self.queue.present(surface_frame));
+            #[cfg(target_os = "android")]
+            if let Some(panel) = panel_frame {
+                crate::spans::time("present", || self.queue.present(panel));
+                if let Some(top) = &mut self.top {
+                    top.panel_drawn(panel_hash);
+                }
+            }
             if self.hdr.is_some()
                 && let Some(marker) = self.hdr_marker.take()
             {
@@ -9549,6 +9974,7 @@ pub(crate) fn copy_frame(
 impl Renderer {
     /// No swapchain paces offscreen frames: keep two on the GPU at most.
     pub fn wait_in_flight(&mut self) {
+        self.settle();
         while self.in_flight.len() > 2 {
             let index = self.in_flight.pop_front();
             let _ = self.device.poll(wgpu::PollType::Wait {
@@ -10730,6 +11156,9 @@ mod tests {
                 continue;
             } else if name == "oit_world.wgsl" {
                 let base = include_str!("terrain.wgsl").to_owned() + include_str!("oit.wgsl");
+                sources.push((path, base + &text));
+            } else if name == "terrain_g52.wgsl" {
+                let base = include_str!("terrain.wgsl").to_owned();
                 sources.push((path, base + &text));
             } else if name == "oit_features.wgsl" {
                 let base = super::entity_shader() + include_str!("oit.wgsl");

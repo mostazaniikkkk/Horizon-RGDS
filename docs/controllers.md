@@ -308,6 +308,12 @@ X/Y, deadzones, glyph style, sneak toggle, and a binding list like the key
 binds screen (pick an action, press a button; conflicts marked as vanilla
 does; reset).
 
+**Aim Assist** (off by default; off, light, medium: `aimAssist` in the file) slows the view over an
+enemy and follows a little of its movement while the crosshair is already on it. It acts only in a
+world played alone (not on servers, worlds open to LAN or split screens), in first person, with a
+weapon in hand, on hostile mobs in plain view, and never with both sticks at rest. Bows and
+crossbows get only the slowdown.
+
 Deadzones are radial (the stick's length, so diagonals aren't clipped) and the
 remaining range is rescaled to 0..1. Look uses a squared curve for precise
 aim near the centre, up to 200°/s yaw and 140°/s pitch at the default

@@ -73,6 +73,10 @@ impl<T> Resident<T> {
         Some(self.get_mut(slot))
     }
     /// The section in `slot` (`Visible::slot`).
+    /// Its geometry's bounds from its origin, where they are known.
+    pub fn bounds_of(&self, slot: u32) -> Option<[Vec3; 2]> {
+        self.bounds[slot as usize]
+    }
     pub fn get(&self, slot: u32) -> &T {
         &self.items[slot as usize].1
     }

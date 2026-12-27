@@ -26,6 +26,9 @@ fn render_specialized(
     mixed: bool,
     settled: u8,
 ) -> Vec<u8> {
+    // 10 and up: the general path under the opaque lightmap.
+    let opaque_light = settled >= 10;
+    let settled = settled % 10;
     let module = naga::front::wgsl::parse_str(source).unwrap();
     let (_, globals) = module
         .types
@@ -144,7 +147,24 @@ fn render_specialized(
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     });
-    let light = white.create_view(&Default::default());
+    // As the game's: opaque.
+    let lightmap = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d::default(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        Default::default(),
+        &[230, 200, 170, 255],
+    );
+    let light = (if settled >= 3 || opaque_light { &lightmap } else { &white })
+        .create_view(&Default::default());
     let sampler = device.create_sampler(&Default::default());
     let entries: Vec<_> = (0..13)
         .map(|binding| wgpu::BindGroupLayoutEntry {
@@ -251,7 +271,9 @@ fn render_specialized(
             cache: None,
         })
     };
-    let pipelines = if split {
+    let pipelines = if settled >= 3 {
+        vec![make_pipeline("vs_g52", "fs_g52_cutout")]
+    } else if split {
         vec![
             make_pipeline("vs_terrain_opaque", "fs_opaque"),
             make_pipeline(
@@ -303,7 +325,7 @@ fn render_specialized(
         contents: &vertices,
         usage: wgpu::BufferUsages::VERTEX,
     });
-    let step = if variant == 0 || settled != 0 {
+    let step = if variant == 0 || matches!(settled, 1 | 2 | 4) {
         1.0 / 32768.0
     } else if variant == 1 {
         1.5 / 32768.0
@@ -488,4 +510,40 @@ fn static_cutout_preserves_alpha_threshold_fog_and_hdr_without_fading() {
             assert_eq!(original, actual, "scene {variant}, alpha {alpha}");
         }
     }
+}
+
+/// The RG DS's terrain against the general one: the same pixels, whole and fading in.
+#[test]
+fn rg_ds_terrain_draws_what_the_general_one_does() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let source = super::g52_shader();
+    let mut drawn = 0;
+    // 0: whole, no fog; 1: fading in under fog; 36: textured edges.
+    for variant in [0, 1, 36] {
+        for alpha in [0, 64, 127, 128, 255] {
+            let step = if variant == 36 { 11 } else { 10 };
+            let expected =
+                render_specialized(&device, &queue, &source, variant, false, alpha, true, step);
+            let actual = render_specialized(
+                &device,
+                &queue,
+                &source,
+                variant,
+                false,
+                alpha,
+                true,
+                if variant == 36 { 4 } else { 3 },
+            );
+            for (i, (a, b)) in expected.iter().zip(&actual).enumerate() {
+                // The frame's alpha only marks HDR light sources, which the RG DS never draws.
+                if i % 4 != 3 {
+                    assert!(a.abs_diff(*b) <= 1, "scene {variant}, alpha {alpha}: {a} {b}");
+                    drawn += u32::from(*a != 0);
+                }
+            }
+        }
+    }
+    assert!(drawn > 1000, "empty image");
 }

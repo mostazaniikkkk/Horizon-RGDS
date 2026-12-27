@@ -3,6 +3,8 @@ use crate::weather::{Time, Vertex};
 
 pub(super) struct Weather {
     pipeline: wgpu::RenderPipeline,
+    /// The RG DS's own (`fs_weather_g52`).
+    g52: Option<G52>,
     /// The layouts of groups 0 (the entities') and 1 (the fall clock), for a native pack's
     /// weather pipeline.
     pub entity_layout: wgpu::BindGroupLayout,
@@ -12,6 +14,16 @@ pub(super) struct Weather {
     vertices: wgpu::Buffer,
     capacity: usize,
     count: u32,
+}
+/// The RG DS's own weather: the rain's and the snow's sprite, each in a texture that repeats.
+struct G52 {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    /// Each sprite's place in the atlas (bits), and group 1 with it.
+    sprites: [Option<([u32; 4], wgpu::BindGroup)>; 2],
+    /// How many of the quads are rain; the snow's follow.
+    rain: u32,
 }
 impl Weather {
     pub fn new(
@@ -40,38 +52,95 @@ impl Weather {
         });
         let attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Float32x4,
             3=>Float32x4,4=>Uint32x4,5=>Unorm8x4,6=>Uint8x4,7=>Uint32];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Weather"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some("vs_weather"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &attributes,
-                })],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
+        let pipeline =
+            |layout: &wgpu::PipelineLayout, vertex: &'static str, fragment: &'static str| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("Weather"),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module: shader,
+                        entry_point: Some(vertex),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<Vertex>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &attributes,
+                        })],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(depth_stencil()),
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: shader,
+                        entry_point: Some(fragment),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: crate::pipeline_cache::of(device).as_ref(),
+                })
+            };
+        let g52 = cfg!(target_os = "android").then(|| {
+            let clock = wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            };
+            let sprite = |binding, ty| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty,
+                count: None,
+            };
+            let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("RG DS weather"),
+                entries: &[
+                    clock,
+                    sprite(
+                        2,
+                        wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                    ),
+                    sprite(
+                        3,
+                        wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    ),
+                ],
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("RG DS weather layout"),
+                bind_group_layouts: &[Some(entities), Some(&bindings)],
                 ..Default::default()
-            },
-            depth_stencil: Some(depth_stencil()),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some("fs_weather"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
+            });
+            G52 {
+                pipeline: pipeline(&layout, "vs_weather_g52", "fs_weather_g52"),
+                layout: bindings,
+                sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("RG DS weather"),
+                    address_mode_u: wgpu::AddressMode::Repeat,
+                    address_mode_v: wgpu::AddressMode::Repeat,
+                    ..Default::default()
+                }),
+                sprites: [None, None],
+                rain: 0,
+            }
         });
+        let pipeline = pipeline(&layout, "vs_weather", "fs_weather");
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Weather time"),
             size: 16,
@@ -88,6 +157,7 @@ impl Weather {
         });
         Self {
             pipeline,
+            g52,
             entity_layout: entities.clone(),
             time_layout: bindings,
             group,
@@ -112,6 +182,7 @@ impl Weather {
         uploads: &mut super::upload::Uploads,
         vertices: &[Vertex],
         time: Time,
+        atlas: Option<&wgpu::Texture>,
     ) {
         self.count = vertices.len() as u32;
         if vertices.is_empty() {
@@ -123,6 +194,49 @@ impl Weather {
         }
         uploads.buffer(encoder, &self.vertices, 0, bytemuck::cast_slice(vertices));
         uploads.buffer(encoder, &self.uniform, 0, bytemuck::bytes_of(&time));
+        let (Some(g52), Some(atlas)) = (&mut self.g52, atlas) else {
+            return;
+        };
+        let rain = vertices.partition_point(|v| v.snow == 0);
+        g52.rain = rain as u32 / 4;
+        for (kind, first) in [vertices[..rain].first(), vertices[rain..].first()]
+            .into_iter()
+            .enumerate()
+        {
+            let Some(rect) = first.map(|v| v.rect) else {
+                continue;
+            };
+            let place = rect.map(f32::to_bits);
+            if g52.sprites[kind].as_ref().is_some_and(|s| s.0 == place) {
+                continue;
+            }
+            let view = super::pack_weather::copy_sprite(device, encoder, atlas, rect);
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("RG DS weather"),
+                layout: &g52.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&g52.sampler),
+                    },
+                ],
+            });
+            g52.sprites[kind] = Some((place, group));
+        }
+    }
+    /// Copies the sprites again before they are next drawn: the atlas is another one.
+    pub fn forget_sprites(&mut self) {
+        if let Some(g52) = &mut self.g52 {
+            g52.sprites = [None, None];
+        }
     }
     /// The classic pipeline, for its layouts.
     pub fn pipeline(&self) -> &wgpu::RenderPipeline {
@@ -151,8 +265,26 @@ impl Weather {
         pass: &mut wgpu::RenderPass<'_>,
         entities: &wgpu::BindGroup,
         native: Option<(&wgpu::RenderPipeline, &wgpu::BindGroup)>,
+        g52: bool,
     ) {
         if self.count == 0 {
+            return;
+        }
+        if let Some(own) = self.g52.as_ref().filter(|_| g52 && native.is_none()) {
+            pass.set_pipeline(&own.pipeline);
+            pass.set_bind_group(0, entities, &[]);
+            pass.set_vertex_buffer(0, self.vertices.slice(..));
+            // The game emits every rain column before the snow ones.
+            for (sprite, quads) in own
+                .sprites
+                .iter()
+                .zip([0..own.rain, own.rain..self.count / 4])
+            {
+                if let Some((_, group)) = sprite.as_ref().filter(|_| !quads.is_empty()) {
+                    pass.set_bind_group(1, group, &[]);
+                    pass.draw_indexed(quads.start * 6..quads.end * 6, 0, 0..1);
+                }
+            }
             return;
         }
         match native {
@@ -304,7 +436,7 @@ pub(super) fn native_pipeline(
             })],
         }),
         multiview_mask: None,
-        cache: None,
+        cache: crate::pipeline_cache::of(device).as_ref(),
     });
     if let Some(e) = pollster::block_on(scope.pop()) {
         return Err(format!("{}: {e}", stage.file));

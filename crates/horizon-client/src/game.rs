@@ -53,10 +53,13 @@ mod advancements;
 mod advancements_screen;
 mod agent;
 mod agent_settings;
+mod aim_assist;
 mod allays;
 mod android_bundled;
 #[cfg(target_os = "android")]
 mod android_input;
+#[cfg(target_os = "android")]
+mod dual_screen;
 mod armor_stands;
 mod atlas_slots;
 mod banners;
@@ -112,6 +115,7 @@ mod dialogs;
 mod discord;
 mod dispense_fixture;
 mod dispenser;
+mod distant_mobs;
 mod dragon;
 mod dynamic_lights;
 mod enchant_effects;
@@ -2664,7 +2668,7 @@ struct Game<'a> {
     perf: horizon_client::telemetry::Session,
     /// Control replies waiting for a rendered frame or a benchmark deadline.
     pending_screenshot: Option<std::sync::mpsc::Sender<String>>,
-    pending_bench: Option<(Instant, std::sync::mpsc::Sender<String>)>,
+    pending_bench: Option<(Instant, std::sync::mpsc::Sender<String>, bool)>,
     /// Recent frame times for the performance overlay.
     frame_graph: horizon_client::perf_overlay::FrameGraph,
     /// Horizon's extras (minimap, auto-reconnect; mods' counters): `game/extras.rs`.
@@ -2763,6 +2767,8 @@ struct Game<'a> {
     gpu_utilization: f64,
     /// The mobs `mob_geometry` drew last frame (`lastEntityRenderStateCount`).
     rendered_mobs: std::cell::Cell<usize>,
+    /// The last pose of the mobs far enough to skip frames (`Graphics::mob_detail_distance`).
+    distant_mobs: std::cell::RefCell<distant_mobs::DistantMobs>,
     /// `ServerChunkCache.lastSpawnState` of each level: its spawnable chunks
     /// and each `MobCategory`'s count.
     spawn_counts: HashMap<Dim, (i32, [i32; 8])>,
@@ -3172,7 +3178,8 @@ impl Game<'_> {
     fn interaction_crosshair(&self) -> bool {
         #[cfg(target_os = "android")]
         {
-            crate::keyboard_mouse_input()
+            horizon_client::dual_screen::active()
+                || crate::keyboard_mouse_input()
                 || self.settings.keypad.enabled
                 || self.pad.touch.settings.crosshair()
                 || self.touch_projectile_crosshair()
@@ -8065,7 +8072,9 @@ impl Game<'_> {
         self.draw_link_prompt(&mut batch);
         // The ToastManager draws over every screen, the title and the
         // options included: the narrator's toast follows the player there.
+        let toasts = batch.vertices.len();
         self.draw_narrator_toast(&mut batch);
+        lift_toasts(&mut batch, toasts);
         // Gui.extractRenderState: the debug overlay comes after the screen
         // and the toasts, so it is over everything, menus included.
         let margins = self.hud_safe_margins();
@@ -8074,6 +8083,9 @@ impl Game<'_> {
                 (b.width * b.scale).round() as u32,
                 (b.height * b.scale).round() as u32,
             ];
+            #[cfg(target_os = "android")]
+            self.dual_debug(b, |game, b| game.draw_debug_overlay(b, safe_size));
+            #[cfg(not(target_os = "android"))]
             self.draw_debug_overlay(b, safe_size);
             self.frame_graph
                 .draw(self.settings.horizon.overlay, b, &self.gui.atlas);
@@ -8090,6 +8102,21 @@ impl Game<'_> {
             + self.clock.fraction() as f32)
             / 24000.0;
         let (w, h) = (batch.width, batch.height);
+        // Two screens: the HUD's vertices from `bottom_at` go to the bottom one, which
+        // has no world or panorama behind it.
+        let dual = horizon_client::dual_screen::active();
+        #[cfg(target_os = "android")]
+        if dual
+            && (self.shows_panorama()
+                || self.loading_reason().is_some()
+                || matches!(self.screen, Screen::Options | Screen::Win))
+        {
+            if self.shows_panorama() {
+                horizon_client::title::draw_top_logo(&self.gui.atlas, &mut batch);
+                batch.bottom_at = batch.vertices.len() as u32;
+            }
+            self.draw_dual_backdrop(&mut batch);
+        }
         // HDR calibration ends when its page does, whatever moved the screen
         // off Options (a death screen opened by a server, say).
         if self.screen != Screen::Options && self.ui.options.calibration_fullscreen.is_some() {
@@ -8152,10 +8179,12 @@ impl Game<'_> {
                     self.settings.file.bool("hideSplashTexts"),
                 );
             }
+            let toasts = batch.vertices.len();
             self.draw_toasts(&mut batch, false);
             self.draw_tutorial_toasts(&mut batch, false);
             self.draw_pack_toasts(&mut batch, false);
             self.draw_music_toast(&mut batch, false);
+            lift_toasts(&mut batch, toasts);
             #[cfg(target_os = "android")]
             {
                 self.poll_native_builds();
@@ -8168,18 +8197,22 @@ impl Game<'_> {
         // The ToastManager draws over every screen: a server's packs
         // download while the connection screen shows.
         if self.remote_overlay(&mut batch) {
+            let toasts = batch.vertices.len();
             horizon_client::hud::inset_overlay(&mut batch, margins, |b| {
                 self.draw_pack_toasts(b, false);
                 self.draw_music_toast(b, false);
             });
+            lift_toasts(&mut batch, toasts);
             return batch;
         }
         if let Some(reason) = self.loading_reason() {
             self.draw_level_loading(&mut batch, reason);
+            let toasts = batch.vertices.len();
             horizon_client::hud::inset_overlay(&mut batch, margins, |b| {
                 self.draw_pack_toasts(b, false);
                 self.draw_music_toast(b, false);
             });
+            lift_toasts(&mut batch, toasts);
             return batch;
         }
         // Hud.extractRenderState: F1 (keyToggleGui) hides camera overlays, the
@@ -8191,6 +8224,17 @@ impl Game<'_> {
         // max(Hud.leftHeight, Hud.rightHeight) after the bars: the item name and
         // the action bar sit above it.
         let mut bar_height = 39;
+        #[cfg(target_os = "android")]
+        let panel = self.dual_panel();
+        #[cfg(not(target_os = "android"))]
+        let panel = false;
+        // The panel is composed at its own rate; in between it keeps its frame.
+        #[cfg(target_os = "android")]
+        let kept = panel && !self.dual_panel_due();
+        #[cfg(not(target_os = "android"))]
+        let kept = false;
+        batch.bottom_kept = kept;
+        let show_bars = show_hud && !kept && (!dual || panel);
         if show_hud {
             self.draw_spyglass(&mut batch);
             // Hud.extractCrosshair / extractItemHotbar / extractPlayerHealth /
@@ -8216,6 +8260,44 @@ impl Game<'_> {
                 let draws = hud_layout::crosshair(wi, hi, attack, full);
                 hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
             }
+        }
+        // The top screen keeps what belongs to the view: the reticle, boss bars,
+        // titles and the sleep fade. All the rest is on the bottom one.
+        #[cfg(target_os = "android")]
+        let bars_from = if dual {
+            if show_hud {
+                self.draw_boss_bars(&mut batch);
+                self.draw_titles(&mut batch, bar_height);
+                if panel && !spectator {
+                    self.draw_selected_name(&mut batch, bar_height, !self.creative);
+                }
+                if let Some((text, at)) = &self.message
+                    && at.elapsed() < Duration::from_secs(3)
+                {
+                    let atlas = &self.gui.atlas;
+                    let tw = HudBatch::text_width(atlas, text);
+                    batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
+                }
+            }
+            let draws = hud_overlays::sleep_overlay(wi, hi, self.sleep_timer as i32);
+            hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
+            batch.bottom_at = batch.vertices.len() as u32;
+            if !kept {
+                self.draw_dual_backdrop(&mut batch);
+            }
+            if show_bars {
+                self.draw_dual_panel(&mut batch);
+            }
+            batch.vertices.len()
+        } else {
+            0
+        };
+        if show_bars {
+            let indicator = self.settings.attack_indicator;
+            #[cfg(target_os = "android")]
+            let indicator =
+                horizon_client::touch::attack_indicator(indicator, self.interaction_crosshair());
+            let strength = self.hand_strength.scale(0.0, self.main_hand_attack_speed());
             if spectator {
                 self.draw_spectator_hotbar(&mut batch);
             } else {
@@ -8223,7 +8305,8 @@ impl Game<'_> {
                 let inputs = hud_layout::HotbarInputs {
                     selected: self.selected as i32,
                     right_handed: !self.settings.main_hand_left,
-                    offhand: self.offhand.is_some(),
+                    // On two screens the enlarged bar has no room for it: the inventory shows it.
+                    offhand: self.offhand.is_some() && !dual,
                     slots: std::array::from_fn(|i| {
                         self.inventory[i]
                             .as_ref()
@@ -8259,13 +8342,15 @@ impl Game<'_> {
                     }
                 }
             }
+        }
+        if show_hud && !dual {
             horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_effect_icons(b));
             // Hud: the action bar and titles draw over the hotbar (nextStratum).
             horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_boss_bars(b));
             horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_extras(b));
             self.draw_mod_shapes(&mut batch);
         }
-        if show_hud {
+        if show_bars {
             // Hud.nextContextualInfoState: the jump bar, the experience bar or
             // the locator bar above the hotbar.
             let has_experience = !self.creative && !spectator;
@@ -8386,14 +8471,16 @@ impl Game<'_> {
                 let draws = self.locator_bar_draws(wi, hi);
                 hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
             }
-            if !spectator {
+            if !spectator && !dual {
                 self.draw_selected_name(&mut batch, bar_height, !self.creative);
             }
         }
         // Hud.extractSleepOverlay: over all health/food bars, under titles and chat.
-        let draws = hud_overlays::sleep_overlay(wi, hi, self.sleep_timer as i32);
-        hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
-        if show_hud {
+        if !dual {
+            let draws = hud_overlays::sleep_overlay(wi, hi, self.sleep_timer as i32);
+            hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
+        }
+        if show_hud && !dual {
             horizon_client::hud::inset_overlay(&mut batch, margins, |b| {
                 self.draw_titles(b, bar_height);
                 self.draw_scoreboard(b);
@@ -8402,13 +8489,32 @@ impl Game<'_> {
         }
         let atlas = &self.gui.atlas;
         if show_hud
+            && !dual
             && let Some((text, at)) = &self.message
             && at.elapsed() < Duration::from_secs(3)
         {
             let tw = HudBatch::text_width(atlas, text);
             batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
         }
-        self.draw_chat(&mut batch);
+        #[cfg(target_os = "android")]
+        if panel && !kept {
+            let scale = horizon_client::dual_screen::panel::BARS_SCALE;
+            batch.scale_since(bars_from, w / 2.0, h, scale, scale);
+            if show_hud {
+                self.over_dual_map(&mut batch, |game, b| {
+                    game.draw_effect_icons(b);
+                    game.draw_extras(b);
+                    game.draw_scoreboard(b);
+                    game.draw_subtitles(b);
+                });
+                self.draw_mod_shapes(&mut batch);
+                self.draw_dual_chat(&mut batch);
+                self.draw_docked_inventory(&mut batch);
+            }
+        }
+        if !panel {
+            self.draw_chat(&mut batch);
+        }
         self.draw_tab_list(&mut batch);
         // Screen.extractBlurredBackground blurs the world and HUD, while the
         // screen's background, widgets, toasts and debug overlay stay sharp.
@@ -8462,6 +8568,7 @@ impl Game<'_> {
             Screen::Playing | Screen::Options | Screen::Win => {}
         }
         self.fire_screen_render_post(&mut batch);
+        let toasts = batch.vertices.len();
         horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_saving_indicator(b));
         horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_toasts(b, !show_hud));
         horizon_client::hud::inset_overlay(&mut batch, margins, |b| {
@@ -8473,6 +8580,7 @@ impl Game<'_> {
         horizon_client::hud::inset_overlay(&mut batch, margins, |b| {
             self.draw_music_toast(b, !show_hud)
         });
+        lift_toasts(&mut batch, toasts);
         if self.server_packs.prompt.is_none() {
             self.remote_hud(&mut batch);
             self.draw_sign_editor(&mut batch);
@@ -8512,7 +8620,19 @@ impl Game<'_> {
     fn creative_tab_open(&self) -> bool {
         self.screen == Screen::Creative && !self.creative_screen.tab().inventory
     }
+    /// The inventory window is the bottom screen's, open beside the world
+    /// (`game/dual_screen.rs`).
+    pub(super) fn inventory_docked(&self) -> bool {
+        #[cfg(target_os = "android")]
+        return self.pad.panel.docked;
+        #[cfg(not(target_os = "android"))]
+        false
+    }
     fn inventory_origin(&self, batch: &HudBatch) -> (f32, f32) {
+        if self.inventory_docked() {
+            let [x, y, ..] = horizon_client::dual_screen::panel::INVENTORY;
+            return (x, y);
+        }
         if self.screen == Screen::Creative {
             return Self::creative_origin(batch);
         }
@@ -8852,21 +8972,26 @@ impl Game<'_> {
         }
     }
     fn draw_inventory(&mut self, batch: &mut HudBatch) {
-        screen_info::begin_container("container");
+        let docked = self.inventory_docked();
+        if !docked {
+            screen_info::begin_container("container");
+        }
         if self.draw_station(batch) {
             return;
         }
         let (ox, oy) = self.inventory_origin(batch);
         {
             let atlas = &self.gui.atlas;
-            batch.fill(
-                atlas,
-                0.0,
-                0.0,
-                batch.width,
-                batch.height,
-                rgba(16, 16, 16, 160),
-            );
+            if !docked {
+                batch.fill(
+                    atlas,
+                    0.0,
+                    0.0,
+                    batch.width,
+                    batch.height,
+                    rgba(16, 16, 16, 160),
+                );
+            }
             let part = |batch: &mut HudBatch,
                         name: &str,
                         sx: f32,
@@ -9011,7 +9136,10 @@ impl Game<'_> {
         self.draw_hovered_slot_highlight(batch, true, ox, oy);
         self.draw_sort_buttons(batch, ox, oy);
         self.draw_recipe_book(batch);
-        let effect_tip = if self.container.is_none() && self.craft_size == 2 && !self.mount_active()
+        let effect_tip = if self.container.is_none()
+            && self.craft_size == 2
+            && !self.mount_active()
+            && !docked
         {
             self.draw_inventory_effects(batch, (ox, oy), 176)
         } else {
@@ -13553,6 +13681,17 @@ impl Game<'_> {
             }
             // The main hand on its arm, the off hand on the other one.
             let left = self.settings.main_hand_left != (hand == Hand::Off);
+            // Moved towards the middle on the RG DS's 4:3 screen (`x` from the middle).
+            let dual = horizon_client::dual_screen::active();
+            let inwards = |x: f32| {
+                let shift = if dual {
+                    horizon_client::first_person::narrow_shift(x, 4.0 / 3.0)
+                } else {
+                    0.0
+                };
+                to_world * glam::Mat4::from_translation(glam::Vec3::new(shift, 0.0, 0.0))
+            };
+            let side = if left { -1.0 } else { 1.0 };
             let Some(stack) = item else {
                 // renderArmWithItem: only the main hand's empty arm shows,
                 // on the main arm (the left one with the main hand set to
@@ -13561,7 +13700,7 @@ impl Game<'_> {
                     continue;
                 }
                 // renderPlayerArm
-                let m = to_world
+                let m = inwards(side * 0.64)
                     * horizon_client::first_person::player_arm_pose(left, inverse_height, attack);
                 self.first_person_arm(left, m, packed, &mut out);
                 continue;
@@ -13569,6 +13708,11 @@ impl Game<'_> {
             if let Some(id) = maps::map_id(&stack) {
                 use horizon_client::first_person::{MapHold, map_arm_poses, one_handed_map_pose};
                 let hold = MapHold::of(hand, off_hand_empty);
+                // A map in both hands is in the middle already.
+                let to_world = match hold {
+                    MapHold::TwoHanded => to_world,
+                    MapHold::OneHanded => inwards(side * 0.635),
+                };
                 // renderOneHandedMap and renderTwoHandedMap: the arms under
                 // the map, unless the player is invisible.
                 if !self.own_invisible() {
@@ -13667,8 +13811,9 @@ impl Game<'_> {
                 }
                 _ => ItemPose::Swing,
             };
-            let m = to_world
-                * horizon_client::first_person::item_pose(left, inverse_height, attack, pose);
+            let pose =
+                horizon_client::first_person::item_pose(left, inverse_height, attack, pose);
+            let m = inwards(pose.w_axis.x) * pose;
             // Seeded by the player id plus the context ordinal.
             let (context, seed) = if left {
                 (
@@ -15023,9 +15168,12 @@ impl Game<'_> {
         // Load the profile's scheme before drawing the first frame or outline.
         #[cfg(target_os = "android")]
         self.pad.touch.viewport(size[0], size[1]);
-        let raw_menu_blur = self.menu_blur();
+        // Two screens: the world stays sharp on top while a menu is open below.
+        let dual = horizon_client::dual_screen::active();
+        let raw_menu_blur = self.menu_blur().filter(|_| !dual);
         #[cfg(target_os = "android")]
-        let in_world_stationary_overlay = !self.shows_panorama()
+        let in_world_stationary_overlay = !dual
+            && !self.shows_panorama()
             && self.player.is_some()
             && !self.pad.touch_ui.floating_menu
             && (self.singleplayer_paused()
@@ -15090,6 +15238,9 @@ impl Game<'_> {
             camera.y.floor() as i32,
             camera.z.floor() as i32,
         ];
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_plant_distance(self.settings.horizon.plant_distance);
+        }
         // The camera inside an opaque block sees nothing through it: disable.
         let cave_culling = self.settings.horizon.cave_culling
             && !self
@@ -15335,7 +15486,11 @@ impl Game<'_> {
             );
         }
         #[cfg(target_os = "android")]
-        if self.pad.touch.editor.is_some() {
+        let dual = horizon_client::dual_screen::active();
+        #[cfg(target_os = "android")]
+        if dual {
+            // The bottom screen's panel replaces the touch controls.
+        } else if self.pad.touch.editor.is_some() {
             let profile_name = self.pad.touch.settings.preset_name.clone();
             horizon_client::touch_ui::draw_hud_editor(
                 &self.pad.touch,
@@ -15399,7 +15554,7 @@ impl Game<'_> {
         #[cfg(target_os = "android")]
         {
             self.android_sync_pointer();
-            if self.pad.touch.editor.is_none() {
+            if !dual && self.pad.touch.editor.is_none() {
                 self.pad.touch_ui.goy_mode = self.pad.touch.settings.control_style
                     == horizon_client::touch::ControlStyle::GoyControl;
                 self.pad
@@ -16647,6 +16802,12 @@ impl Game<'_> {
         if !ours {
             return;
         }
+        // The focus went to our own top window, which forwards the pad; leaving the
+        // app suspends it instead.
+        #[cfg(target_os = "android")]
+        if matches!(event, WindowEvent::Focused(false)) && horizon_client::dual_screen::active() {
+            return;
+        }
         #[cfg(target_os = "android")]
         if let WindowEvent::KeyboardInput { event, .. } = &mut event
             && !matches!(event.physical_key, PhysicalKey::Code(_))
@@ -16926,6 +17087,12 @@ impl Game<'_> {
             use winit::event::TouchPhase;
             self.last_input = Instant::now();
             self.pad.menu.keyboard_focus = false;
+            if horizon_client::dual_screen::active() && self.pad.touch.editor.is_none() {
+                if let Err(error) = self.dual_touch(touch, event_loop, id) {
+                    log::warn!("Bottom screen: {error}");
+                }
+                return;
+            }
             let size = if let Some(r) = self.renderer.as_ref() {
                 winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
             } else if let Some(w) = self.window.as_ref() {
@@ -18404,6 +18571,10 @@ impl Game<'_> {
                     horizon_client::heartbeat::set_lan(self.is_published());
                     self.update_discord_presence();
                     let steps = self.clock.advance(elapsed);
+                    #[cfg(target_os = "android")]
+                    {
+                        self.pad.panel.ticked = steps > 0;
+                    }
                     // The world ticking in the frame: once its ticks took a
                     // tick's length, the rest are dropped (`FixedStep::tick_fits`).
                     let in_frame = self.remote.is_none();
@@ -18458,7 +18629,8 @@ impl Game<'_> {
                         let spans = horizon_client::spans::take();
                         #[cfg(target_os = "android")]
                         crate::performance::slow_frame(cpu, &spans);
-                        if cpu > threshold {
+                        let wall = now.elapsed().as_secs_f32() * 1000.0;
+                        if wall > threshold {
                             // The render thread's own CPU time in the frame:
                             // far below the wall time, the frame waited.
                             let worked = horizon_client::spans::thread_cpu()
@@ -18467,7 +18639,7 @@ impl Game<'_> {
                                     format!(", cpu {:.1} ms", (end - start).as_secs_f32() * 1000.0)
                                 });
                             log::info!(
-                                "Horizon: slow frame {cpu:.1} ms{worked} ({steps} ticks): {}",
+                                "Horizon: slow frame {wall:.1} ms, without waits {cpu:.1} ms{worked} ({steps} ticks): {}",
                                 horizon_client::spans::describe(&spans)
                             );
                         }
@@ -18706,6 +18878,15 @@ impl Game<'_> {
         } else if self.options.headless {
             // The headless loop paces the frames itself (`run_headless`).
             self.handle_window_event(event_loop, WindowId::dummy(), WindowEvent::RedrawRequested);
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if self.renderer.as_ref().is_some_and(|r| r.suspended) {
+            // The screen is off or another app is in front: no frame paces the loop, and
+            // unpaced it kept a core busy. Events still wake it at once.
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(50),
+            ));
             return;
         }
         event_loop.set_control_flow(ControlFlow::Poll);
@@ -19159,6 +19340,7 @@ impl<'a> Game<'a> {
             memory_meter: Default::default(),
             gpu_utilization: 0.0,
             rendered_mobs: Default::default(),
+            distant_mobs: Default::default(),
             spawn_counts: HashMap::new(),
             pause_menu: true,
             pause_focus: None,
@@ -20422,6 +20604,14 @@ fn hwnd(window: &Window) -> Option<isize> {
             _ => None,
         },
         Err(_) => None,
+    }
+}
+
+/// On two screens the notices drawn since vertex `start` go to the top one: on the
+/// bottom one they would cover what the player touches.
+fn lift_toasts(batch: &mut HudBatch, start: usize) {
+    if horizon_client::dual_screen::active() {
+        batch.lift_to_top(start);
     }
 }
 

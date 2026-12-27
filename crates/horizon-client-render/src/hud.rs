@@ -1025,6 +1025,10 @@ pub struct HudBatch {
     pub game_time: f32,
     /// Screen's first vertex: the preceding HUD is part of its blurred background.
     pub blur_at: u32,
+    /// First vertex of the bottom screen (`dual_screen`); 0 puts everything there.
+    pub bottom_at: u32,
+    /// The bottom screen keeps its last frame: its vertices here are incomplete.
+    pub bottom_kept: bool,
     /// Player object profiles encountered while painting text this frame.
     pub inline_profiles: Vec<serde_json::Value>,
     glyph_scratch: Vec<GlyphEntry>,
@@ -1094,6 +1098,8 @@ impl HudBatch {
             glint_alpha: 0.75,
             game_time: 0.0,
             blur_at: 0,
+            bottom_at: 0,
+            bottom_kept: false,
             inline_profiles: Vec::new(),
             glyph_scratch: Vec::new(),
         }
@@ -1275,6 +1281,32 @@ impl HudBatch {
             v.pos[0] = cx + (v.pos[0] - cx) * sx;
             v.pos[1] = cy + (v.pos[1] - cy) * sy;
         }
+    }
+    /// Move everything drawn since vertex `start` up by `by` GUI pixels.
+    pub fn raise_since(&mut self, start: usize, by: f32) {
+        for v in &mut self.vertices[start..] {
+            v.pos[1] -= by;
+        }
+    }
+    /// Give the top screen what was drawn since vertex `start`, over what it has
+    /// (`bottom_at`), wherever in the frame it was drawn.
+    pub fn lift_to_top(&mut self, start: usize) {
+        let from = self.bottom_at as usize;
+        let count = self.vertices.len().saturating_sub(start);
+        if count == 0 || start < from {
+            return;
+        }
+        self.vertices[from..].rotate_right(count);
+        for (range, _) in &mut self.blends {
+            if range.start as usize >= start {
+                *range = range.start - (start - from) as u32..range.end - (start - from) as u32;
+            } else if range.start as usize >= from {
+                *range = range.start + count as u32..range.end + count as u32;
+            }
+        }
+        // They are drawn in order.
+        self.blends.sort_by_key(|(range, _)| range.start);
+        self.bottom_at += count as u32;
     }
     pub fn clip_since(&mut self, start: usize, x0: f32, y0: f32, x1: f32, y1: f32) {
         let quads: Vec<[HudVertex; 6]> = self.vertices[start..].as_chunks::<6>().0.to_vec();
@@ -2015,7 +2047,7 @@ impl HudRenderer {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::pipeline_cache::of(device).as_ref(),
             })
         };
         let pipeline = create("HUD", wgpu::BlendState::ALPHA_BLENDING, "fs_main", false);
@@ -2452,6 +2484,30 @@ mod tests {
         assert_eq!(batch.vertices[6].pos, padding);
         batch.quad(quad, [[0.0; 2]; 4], u32::MAX);
         assert_eq!(batch.vertices[12].pos, existing);
+    }
+
+    #[test]
+    fn lifting_moves_a_late_overlay_and_its_blend_to_the_top_screen() {
+        let mut batch = HudBatch::new([640, 480]);
+        let quad = |batch: &mut HudBatch, x: f32| {
+            let corners = [[x, 0.0], [x + 1.0, 0.0], [x + 1.0, 1.0], [x, 1.0]];
+            batch.quad(corners, [[0.0; 2]; 4], u32::MAX);
+        };
+        quad(&mut batch, 10.0); // top
+        batch.bottom_at = 6;
+        quad(&mut batch, 20.0); // bottom
+        quad(&mut batch, 30.0);
+        quad(&mut batch, 40.0); // the overlay
+        batch.blends = vec![(6..12, Blend::Additive), (18..24, Blend::Additive)];
+        batch.lift_to_top(18);
+        let quads: Vec<f32> = batch.vertices.iter().step_by(6).map(|v| v.pos[0]).collect();
+        assert_eq!(quads, [10.0, 40.0, 20.0, 30.0]);
+        assert_eq!(batch.bottom_at, 12);
+        let ranges: Vec<_> = batch.blends.iter().map(|(r, _)| r.clone()).collect();
+        assert_eq!(ranges, [6..12, 12..18]);
+        // Nothing drawn: nothing moves.
+        batch.lift_to_top(24);
+        assert_eq!(batch.bottom_at, 12);
     }
 
     #[test]
@@ -3298,6 +3354,8 @@ mod tests {
                 glint_alpha: 0.75,
                 game_time: 0.0,
                 blur_at: 0,
+                bottom_at: 0,
+                bottom_kept: false,
                 inline_profiles: Vec::new(),
                 glyph_scratch: Vec::new(),
             };

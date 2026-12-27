@@ -116,7 +116,10 @@ fn sprite(name: &str) -> String {
 impl Game<'_> {
     /// The book the open screen has, if any.
     fn active_book(&self) -> Option<BookType> {
-        if self.screen != Screen::Inventory || self.station.is_some() {
+        if self.screen != Screen::Inventory
+            || self.station.is_some()
+            || self.inventory_docked()
+        {
             return None;
         }
         // A mod's screen has no book.

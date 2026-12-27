@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 pub mod android_gamepad;
 pub mod android_runtime;
+pub mod dual_screen;
 pub mod assets;
 pub mod atlas_sources;
 pub mod audio;
@@ -68,6 +69,7 @@ pub mod pack_screen;
 pub mod packs;
 pub mod par;
 pub mod particles;
+mod pipeline_cache;
 pub mod poi_sections;
 pub mod post_chain;
 pub mod post_glsl;
@@ -120,7 +122,7 @@ pub use horizon_client_core::scoreboard;
 pub use horizon_client_core::snbt;
 pub use horizon_client_core::text;
 pub use horizon_client_input::clipboard;
-pub use horizon_client_input::gamepad;
+pub use horizon_client_input::{aim_assist, gamepad};
 pub use horizon_client_input::input;
 pub use horizon_client_input::interaction_input;
 pub use horizon_client_input::key_names;

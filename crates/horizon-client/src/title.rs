@@ -92,7 +92,7 @@ fn recover_issues(dir: &Path) -> [Option<crate::save::DatIssue>; 2] {
 /// apart): the title's top.
 /// `LogoRenderer.extractRenderState`: the logo's top 44 of 64 rows, then the
 /// edition banner's top 14 of 16 rows overlapping its bottom by 7.
-fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
+pub fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
     batch.sprite_region(
         atlas,
         "gui/title/minecraft",
@@ -107,6 +107,21 @@ fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
         128.0,
         16.0,
     );
+}
+
+/// How far below its place at the top of a window the logo (30 to 81) goes to be in the
+/// middle of the top screen.
+fn top_logo_drop(h: f32) -> f32 {
+    ((h - 51.0) / 2.0).floor() - 30.0
+}
+/// The logo in the middle of a two-screen handheld's top screen.
+pub fn draw_top_logo(atlas: &HudAtlas, batch: &mut HudBatch) {
+    let (w, h) = (batch.width.ceil(), batch.height.ceil());
+    let start = batch.vertices.len();
+    draw_logo(atlas, batch, w);
+    for v in &mut batch.vertices[start..] {
+        v.pos[1] += top_logo_drop(h);
+    }
 }
 
 /// `OptimizeWorldScreen.DIMENSION_COLORS`.
@@ -1572,7 +1587,12 @@ impl Title {
         match &self.mode {
             Mode::Main => {
                 let cx = (w / 2.0).floor();
-                let y = (h / 4.0).floor() + 48.0;
+                // Without the logo above them the buttons (116 high) go in the middle.
+                let y = if crate::dual_screen::active() {
+                    ((h - 116.0) / 2.0).floor()
+                } else {
+                    (h / 4.0).floor() + 48.0
+                };
                 let mut buttons = vec![
                     b(
                         cx - 100.0,
@@ -2300,7 +2320,11 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         }
         match &self.mode {
             Mode::Main => {
-                draw_logo(atlas, batch, w);
+                // On two screens the logo is on the top one already; its splash joins it.
+                let dual = crate::dual_screen::active();
+                if !dual {
+                    draw_logo(atlas, batch, w);
+                }
                 if !hide_splash && let Some(splash) = self.splash.as_deref() {
                     let tw = HudBatch::text_width(atlas, splash);
                     let start = batch.vertices.len();
@@ -2320,12 +2344,23 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                         * 100.0
                         / (tw + 32.0);
                     let (sin, cos) = (-20.0f32).to_radians().sin_cos();
+                    // The console's screen is narrower than any window's: a long line stays on it.
+                    let half = tw / 2.0 * 180.0 / (tw + 32.0) * cos;
+                    let middle = if dual {
+                        (w / 2.0 + 123.0).min(w - half - 6.0)
+                    } else {
+                        w / 2.0 + 123.0
+                    };
+                    let base = if dual { 69.0 + top_logo_drop(h) } else { 69.0 };
                     for v in &mut batch.vertices[start..] {
                         let [x, y] = v.pos;
                         v.pos = [
-                            w / 2.0 + 123.0 + scale * (x * cos - y * sin),
-                            69.0 + scale * (x * sin + y * cos),
+                            middle + scale * (x * cos - y * sin),
+                            base + scale * (x * sin + y * cos),
                         ];
+                    }
+                    if dual {
+                        batch.lift_to_top(start);
                     }
                 }
                 #[cfg(target_os = "android")]
@@ -2335,7 +2370,12 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 );
                 #[cfg(not(target_os = "android"))]
                 let version = format!("Horizon {} (Rust)", horizon_core::VANILLA_VERSION);
+                let start = batch.vertices.len();
                 batch.text(atlas, &version, 2.0, h - 10.0, u32::MAX, true);
+                // On the narrow bottom screen it would run into the notice.
+                if dual {
+                    batch.lift_to_top(start);
+                }
                 // A nightly names its build in the top-left corner, the one spot no button reaches at any GUI
                 // scale, so screenshots and reports say which build they come from.
                 if let Some(nightly) = horizon_core::release::nightly_label() {

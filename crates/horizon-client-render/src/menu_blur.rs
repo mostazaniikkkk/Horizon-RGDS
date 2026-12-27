@@ -104,7 +104,7 @@ impl MenuBlur {
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
-            cache: None,
+            cache: crate::pipeline_cache::of(device).as_ref(),
         });
         // The post chain's "bilinear": true inputs, clamped like render targets.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {

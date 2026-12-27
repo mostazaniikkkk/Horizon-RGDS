@@ -68,6 +68,76 @@ pub fn cells(radius: i32) -> impl Iterator<Item = (i32, i32)> {
     })
 }
 
+/// A cloud face's corners, its shade in `Uniform::colors` and its normal (for shader packs).
+fn face_corners([x0, z0, x1, z1]: [f32; 4], direction: u8) -> ([[f32; 3]; 4], u32, [i8; 4]) {
+    let (y0, y1) = (0.0, 4.0);
+    match direction {
+        0 => (
+            [[x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [x0, y0, z0]],
+            1,
+            [0, -127, 0, 0],
+        ),
+        1 => (
+            [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]],
+            0,
+            [0, 127, 0, 0],
+        ),
+        2 => (
+            [[x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0]],
+            2,
+            [0, 0, -127, 0],
+        ),
+        3 => (
+            [[x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [x0, y0, z1]],
+            2,
+            [0, 0, 127, 0],
+        ),
+        4 => (
+            [[x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [x0, y0, z0]],
+            3,
+            [-127, 0, 0, 0],
+        ),
+        _ => (
+            [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]],
+            3,
+            [127, 0, 0, 0],
+        ),
+    }
+}
+
+/// `at` as rectangles [x0, z0, x1, z1) that cover exactly its cells: rows grown along x, then z.
+fn rectangles(radius: i32, at: impl Fn(i32, i32) -> bool) -> Vec<[i32; 4]> {
+    let side = 2 * radius + 1;
+    let mut open: Vec<bool> = (0..side * side)
+        .map(|i| at(i % side - radius, i / side - radius))
+        .collect();
+    let mut out = Vec::new();
+    for z in 0..side {
+        let mut x = 0;
+        while x < side {
+            if !open[(z * side + x) as usize] {
+                x += 1;
+                continue;
+            }
+            let mut x1 = x + 1;
+            while x1 < side && open[(z * side + x1) as usize] {
+                x1 += 1;
+            }
+            let row = |z: i32| (z * side + x) as usize..(z * side + x1) as usize;
+            let mut z1 = z + 1;
+            while z1 < side && open[row(z1)].iter().all(|&o| o) {
+                z1 += 1;
+            }
+            for z in z..z1 {
+                open[row(z)].fill(false);
+            }
+            out.push([x - radius, z - radius, x1 - radius, z1 - radius]);
+            x = x1;
+        }
+    }
+    out
+}
+
 /// Per-frame cloud inputs. Resources are immutable for the renderer's lifetime:
 /// resource-pack reloads replace the renderer and its cache together.
 pub struct Input<'a> {
@@ -81,12 +151,13 @@ pub struct Input<'a> {
     pub color: [f32; 4],
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct MeshKey {
     cell_x: i64,
     cell_z: i64,
     radius: i32,
     fast: bool,
+    merged: bool,
     // The two vertical face tests include both surfaces at the boundaries.
     top: bool,
     bottom: bool,
@@ -116,6 +187,7 @@ impl Input<'_> {
             cell_z,
             radius: radius_cells(self.range),
             fast: self.fast,
+            merged: false,
             top: bottom <= 0.0,
             bottom: bottom + 4.0 >= 0.0,
         };
@@ -143,13 +215,187 @@ impl Input<'_> {
 pub(crate) struct Mesh {
     key: Option<MeshKey>,
     pub vertices: Vec<crate::mesher::Vertex>,
+    /// The mesh a worker is building (`prepare_ahead`).
+    building: Option<std::thread::JoinHandle<(MeshKey, Vec<crate::mesher::Vertex>)>>,
+}
+
+/// How many cells the camera may move from the centre of a mesh built ahead, and after how
+/// many the next one is begun.
+const SLACK: i32 = 4;
+const AHEAD: i64 = 2;
+
+/// Neighbouring faces of one plane as one quad each, for every camera up to `slack` cells
+/// from the centre.
+fn merged_mesh(
+    (w, h, cells): &(u32, u32, Vec<bool>),
+    key: &MeshKey,
+    uv: [f32; 2],
+    slack: i32,
+) -> Vec<crate::mesher::Vertex> {
+    let mut vertices = Vec::new();
+    let radius = key.radius + slack;
+    let raw = |x: i32, z: i32| {
+        let cx = (key.cell_x + i64::from(x)).rem_euclid(i64::from(*w)) as usize;
+        let cz = (key.cell_z + i64::from(z)).rem_euclid(i64::from(*h)) as usize;
+        cells[cz * *w as usize + cx]
+    };
+    let at = |x: i32, z: i32| x * x + z * z <= radius * radius && raw(x, z);
+    // `face_mask` for the exterior faces, seen from any of those cameras.
+    let mask = |x: i32, z: i32| {
+        let mut mask = u16::from(key.bottom) | u16::from(key.top) << 1;
+        for (i, (seen, dx, dz)) in [
+            (z > -slack, 0, -1),
+            (z < slack, 0, 1),
+            (x > -slack, -1, 0),
+            (x < slack, 1, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if seen && !raw(x + dx, z + dz) {
+                mask |= 1 << (i + 2);
+            }
+        }
+        mask
+    };
+    let mut push = |p: [[f32; 3]; 4], shade: u32| {
+        vertices.extend(p.map(|pos| crate::mesher::Vertex {
+            normal: [0; 4],
+            pos,
+            uv,
+            layer: 4,
+            color: u32::MAX,
+            light: shade,
+            glint_uv: [0.0, 0.0],
+        }));
+    };
+    if key.fast {
+        // The bottom alone, lit as `flat_cell`'s (shade 0), in both windings.
+        for rect in rectangles(radius, at) {
+            let [x0, z0, x1, z1] = rect.map(|v| v as f32 * 12.0);
+            let p = [[x1, 0.0, z0], [x1, 0.0, z1], [x0, 0.0, z1], [x0, 0.0, z0]];
+            push(p, 0);
+            push([p[3], p[2], p[1], p[0]], 0);
+        }
+        return vertices;
+    }
+    let mut face = |rect: [i32; 4], direction: u8, inside: bool| {
+        let (p, shade, _) = face_corners(rect.map(|v| v as f32 * 12.0), direction);
+        push(if inside { [p[3], p[2], p[1], p[0]] } else { p }, shade);
+    };
+    for direction in 0..2u8 {
+        let shown = |x, z| at(x, z) && mask(x, z) & (1 << direction) != 0;
+        for rect in rectangles(radius, shown) {
+            face(rect, direction, false);
+        }
+    }
+    // Walls: runs of cells along the wall.
+    for direction in 2..6u8 {
+        let along_x = direction < 4;
+        let shown = |along: i32, across: i32| {
+            let (x, z) = if along_x { (along, across) } else { (across, along) };
+            at(x, z) && mask(x, z) & (1 << direction) != 0
+        };
+        for across in -radius..=radius {
+            let mut from = None;
+            for along in -radius..=radius + 1 {
+                match (from, shown(along, across)) {
+                    (None, true) => from = Some(along),
+                    (Some(start), false) => {
+                        let rect = if along_x {
+                            [start, across, along, across + 1]
+                        } else {
+                            [across, start, across + 1, along]
+                        };
+                        face(rect, direction, false);
+                        from = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    // The insides of the cells around the camera.
+    let near = 1 + slack;
+    for (x, z) in (-near..=near).flat_map(|x| (-near..=near).map(move |z| (x, z))) {
+        if at(x, z) {
+            for direction in 0..6u8 {
+                face([x, z, x + 1, z + 1], direction, true);
+            }
+        }
+    }
+    vertices
 }
 
 impl Mesh {
     /// Returns true only when vertices must be uploaded. Sub-cell motion and
     /// color changes update only the uniform, as in CloudRenderer.prepare.
     pub fn prepare(&mut self, input: &Input<'_>) -> (bool, Uniform) {
-        let (key, uniform) = input.state();
+        self.prepare_with(input, false)
+    }
+    /// `prepare_with(input, true)` without its pause: the mesh serves the cells around its
+    /// centre too, and a worker builds the next one before the camera leaves them. Walking
+    /// crosses a cell every 12 blocks, and building on the RG DS takes about 50 ms.
+    pub fn prepare_ahead(&mut self, input: &Input<'_>) -> (bool, Uniform) {
+        let (mut wanted, mut uniform) = input.state();
+        wanted.merged = true;
+        let (w, h, _) = input.texture;
+        if *w == 0 || *h == 0 {
+            return self.prepare_with(input, true);
+        }
+        let mut rebuilt = false;
+        if self.building.as_ref().is_some_and(|b| b.is_finished())
+            && let Some(Ok((key, vertices))) = self.building.take().map(|b| b.join())
+        {
+            self.key = Some(key);
+            self.vertices = vertices;
+            rebuilt = true;
+        }
+        // The camera's cell from the mesh's centre, on a texture that repeats.
+        let moved = |key: &MeshKey| {
+            [(wanted.cell_x - key.cell_x, *w), (wanted.cell_z - key.cell_z, *h)].map(|(d, size)| {
+                let size = i64::from(size);
+                (d + size / 2).rem_euclid(size) - size / 2
+            })
+        };
+        let far = |d: [i64; 2]| d[0].abs().max(d[1].abs());
+        let usable = |key: &MeshKey| {
+            key.merged
+                && (key.radius, key.fast) == (wanted.radius, wanted.fast)
+                && far(moved(key)) <= i64::from(SLACK)
+        };
+        if !self.key.as_ref().is_some_and(usable) {
+            // The first one, a new setting or a teleport.
+            self.building = None;
+            self.vertices = merged_mesh(input.texture, &wanted, input.uv, SLACK);
+            self.key = Some(wanted.clone());
+            rebuilt = true;
+        }
+        let key = self.key.as_ref().expect("built above");
+        let d = moved(key);
+        if self.building.is_none()
+            && (far(d) >= AHEAD || (key.top, key.bottom) != (wanted.top, wanted.bottom))
+        {
+            let (texture, uv, next) = (input.texture.clone(), input.uv, wanted.clone());
+            self.building = std::thread::Builder::new()
+                .name("Clouds".into())
+                .spawn(move || {
+                    horizon_threads::behind_server();
+                    let vertices = merged_mesh(&texture, &next, uv, SLACK);
+                    (next, vertices)
+                })
+                .ok();
+        }
+        uniform.offset[0] -= d[0] as f32 * 12.0;
+        uniform.offset[2] -= d[1] as f32 * 12.0;
+        (rebuilt, uniform)
+    }
+    /// `merged`: neighbouring faces of one plane as one quad, a third of the geometry. The same
+    /// surface, but in no order and too large for a fog worked out at its corners, so only for
+    /// clouds.wgsl's depth pass and per-pixel fog.
+    pub fn prepare_with(&mut self, input: &Input<'_>, merged: bool) -> (bool, Uniform) {
+        let (mut key, uniform) = input.state();
+        key.merged = merged;
         if self.key.as_ref() == Some(&key) {
             return (false, uniform);
         }
@@ -182,6 +428,11 @@ impl Mesh {
         let (cell_x, cell_z, radius) = (key.cell_x, key.cell_z, key.radius);
         let bottom = uniform.offset[1];
         let uv = input.uv;
+        if merged {
+            self.vertices = merged_mesh(input.texture, &key, uv, 0);
+            self.key = Some(key);
+            return (true, uniform);
+        }
         for (dx_i32, dz_i32) in self::cells(radius) {
             let (cx, cz) = (cell_x + i64::from(dx_i32), cell_z + i64::from(dz_i32));
             let ux = wrap_x(cx);
@@ -192,7 +443,7 @@ impl Mesh {
             }
             let x0 = dx_i32 as f32 * 12.0;
             let z0 = dz_i32 as f32 * 12.0;
-            let (x1, z1, y0, y1) = (x0 + 12.0, z0 + 12.0, 0.0, 4.0);
+            let (x1, z1) = (x0 + 12.0, z0 + 12.0);
             // The face's normal is for shader packs (`gl_Normal`); the game's clouds shade by
             // `shade`.
             let mut quad = |p: [[f32; 3]; 4], shade: u32, normal: [i8; 4]| {
@@ -232,38 +483,7 @@ impl Mesh {
                 ],
             );
             for (direction, inside) in faces(mask) {
-                let (p, shade, n) = match direction {
-                    0 => (
-                        [[x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [x0, y0, z0]],
-                        1,
-                        [0, -127, 0, 0],
-                    ),
-                    1 => (
-                        [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]],
-                        0,
-                        [0, 127, 0, 0],
-                    ),
-                    2 => (
-                        [[x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0]],
-                        2,
-                        [0, 0, -127, 0],
-                    ),
-                    3 => (
-                        [[x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [x0, y0, z1]],
-                        2,
-                        [0, 0, 127, 0],
-                    ),
-                    4 => (
-                        [[x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [x0, y0, z0]],
-                        3,
-                        [-127, 0, 0, 0],
-                    ),
-                    _ => (
-                        [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]],
-                        3,
-                        [127, 0, 0, 0],
-                    ),
-                };
+                let (p, shade, n) = face_corners([x0, z0, x1, z1], direction);
                 if inside {
                     quad([p[3], p[2], p[1], p[0]], shade, n.map(|c| -c));
                 } else {
@@ -347,6 +567,58 @@ mod tests {
         assert!(!reloaded.prepare(&input).0);
     }
 
+    /// Every quad of a mesh as its 12x12 (or 12x4) pieces: plane, side, shade and place.
+    fn pieces(mesh: &Mesh) -> Vec<([i32; 3], [i32; 3], u32)> {
+        let mut out = Vec::new();
+        for q in mesh.vertices.chunks(4) {
+            let p = [0, 1, 2, 3].map(|i| q[i].pos.map(|v| v as i32));
+            let (a, b, c) = (0, 1, 2);
+            let e = |i: usize, j: usize| [0, 1, 2].map(|k| p[j][k] - p[i][k]);
+            let (u, v) = (e(a, b), e(b, c));
+            let n = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ]
+            .map(i32::signum);
+            let low = [0, 1, 2].map(|k| p.iter().map(|p| p[k]).min().unwrap());
+            let high = [0, 1, 2].map(|k| p.iter().map(|p| p[k]).max().unwrap());
+            for x in (low[0]..high[0].max(low[0] + 1)).step_by(12) {
+                for z in (low[2]..high[2].max(low[2] + 1)).step_by(12) {
+                    out.push(([x, low[1], z], n, q[0].light));
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+    #[test]
+    fn merged_clouds_cover_exactly_the_same_faces() {
+        let texture = (
+            16,
+            16,
+            (0..256).map(|i| (i * 7 + i / 16) % 5 != 0).collect(),
+        );
+        for (y, fast) in [(80.0, false), (194.0, false), (250.0, false), (80.0, true)] {
+            let input = Input {
+                texture: &texture,
+                uv: [0.5; 2],
+                camera: glam::DVec3::new(30.0, y, -50.0),
+                time: 50,
+                partial_tick: 0.0,
+                range: 12,
+                fast,
+                color: [1.0; 4],
+            };
+            let (mut cells, mut merged) = (Mesh::default(), Mesh::default());
+            cells.prepare(&input);
+            assert!(merged.prepare_with(&input, true).0);
+            assert!(merged.vertices.len() < cells.vertices.len());
+            assert_eq!(pieces(&merged), pieces(&cells));
+            // Changing the kind of mesh rebuilds it.
+            assert!(merged.prepare(&input).0);
+        }
+    }
     #[test]
     fn settings_and_packed_alpha_gate_clouds() {
         for mode in ["false", "fast", "true"] {
@@ -431,5 +703,63 @@ mod tests {
         assert!(mesh.prepare(&input).0);
         assert!(!mesh.vertices.is_empty());
         assert_eq!(mesh.vertices.len() % 4, 0);
+    }
+
+    /// A mesh built ahead holds, for every camera it serves, each face its own mesh would,
+    /// in the same place.
+    #[test]
+    fn meshes_built_ahead_hold_the_faces_of_every_camera_they_serve() {
+        let texture = (
+            64,
+            64,
+            (0..4096u32).map(|i| i.wrapping_mul(2654435761) >> 30 != 0).collect(),
+        );
+        let input = |x: f64| Input {
+            texture: &texture,
+            uv: [0.0; 2],
+            camera: glam::DVec3::new(x, 70.0, 5.0),
+            time: 0,
+            partial_tick: 0.0,
+            range: 8,
+            fast: false,
+            color: [1.0; 4],
+        };
+        // Unit faces, each by its lowest corner in twelfths of a block and its shade.
+        let units = |mesh: &Mesh, uniform: &Uniform| {
+            let mut out = std::collections::HashSet::new();
+            for q in mesh.vertices.as_chunks::<4>().0 {
+                let at = |v: usize, a: usize| (q[v].pos[a] + uniform.offset[a]).round() as i32;
+                let span = |a: usize| {
+                    let all = [0, 1, 2, 3].map(|v| at(v, a));
+                    (*all.iter().min().unwrap(), *all.iter().max().unwrap())
+                };
+                let (x, y, z) = (span(0), span(1), span(2));
+                let wide = |s: (i32, i32)| (0..((s.1 - s.0) / 12).max(1)).map(move |i| s.0 + i * 12);
+                // Its winding, which tells the two sides apart.
+                let side = {
+                    let p = [0, 1, 2].map(|v| glam::Vec3::from(q[v].pos));
+                    let n = (p[1] - p[0]).cross(p[2] - p[0]).normalize();
+                    (n.x as i32, n.y as i32, n.z as i32)
+                };
+                for ux in wide(x) {
+                    for uz in wide(z) {
+                        out.insert((ux, y, uz, side, q[0].light));
+                    }
+                }
+            }
+            out
+        };
+        let mut ahead = Mesh::default();
+        ahead.prepare_ahead(&input(3.0));
+        for x in [3.0, 14.0, 27.0, 40.0, 51.0, -9.0, -40.0] {
+            // A mesh of its own centre alone: not the next one a worker may have built.
+            ahead.building = None;
+            let mut own = Mesh::default();
+            let (_, own_uniform) = own.prepare_with(&input(x), true);
+            let (rebuilt, uniform) = ahead.prepare_ahead(&input(x));
+            assert!(!rebuilt, "{x}");
+            let (own, ahead) = (units(&own, &own_uniform), units(&ahead, &uniform));
+            assert!(!own.is_empty() && own.is_subset(&ahead), "{x}");
+        }
     }
 }

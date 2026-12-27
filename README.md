@@ -1,3 +1,29 @@
+# Horizon for the Anbernic RG DS
+
+An unofficial build of [Horizon Android](https://github.com/GoyDevv/Horizon-Android) made for one console: the
+**Anbernic RG DS** (RK3568, one-core Mali-G52, two 640×480 screens, stock Android 14). Other devices are not a goal here.
+
+**Two screens.** The game fills the top screen in native 4:3; the bottom one is a touch panel with the inventory and a map.
+The minimap and coordinates show only where the world allows cheats.
+
+**Made for its GPU.** Its own terrain, cloud and rain shaders, joined block faces, faces and plants that look away left out
+early, vertical sync with frames sent from a thread of their own, and shaders cached on disk.
+
+**Extras, off by default.** Light aim assist in single player, and distant mobs animated less often.
+
+**State: work in progress.** The aim is to never go below 30 fps on screen. In the last measured build (two screens, clouds
+on, render distance 8) no frame of a walk in the rain did (0 of 635), but flying in the rain still had a few (3 of 609) and
+an open sea full of seagrass stayed close to the limit. The source is slightly ahead of that build: its latest fix, for that
+sea, has not been measured on the console yet.
+
+You need your own copy of Minecraft: Java Edition; no game files are included. Build it as in the [build guide](docs/android.md),
+for `arm64-v8a` only. The in-app updater and the download links below lead to the original project's releases, not to this
+build. Horizon and Horizon Android are the work of their authors, under the [MIT license](LICENSE).
+
+---
+
+The original README follows.
+
 [![Sponsor GoyDevv](https://img.shields.io/badge/Sponsor-GoyDevv-%23EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/GoyDevv)
 
 <p align="center">

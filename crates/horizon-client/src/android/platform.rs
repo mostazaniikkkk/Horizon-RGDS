@@ -68,6 +68,90 @@ pub extern "system" fn native_input_devices_changed(_env: JNIEnv<'_>, _activity:
     INPUT_LISTENER_ACTIVE.store(true, Ordering::Release);
 }
 
+/// The `Presentation` on the top screen got a surface, or lost it (null).
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeTopSurface")]
+pub extern "system" fn native_top_surface(
+    env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+    surface: JObject<'_>,
+    width: i32,
+    height: i32,
+) {
+    use horizon_client::dual_screen;
+    let window = (!surface.is_null() && width > 0 && height > 0)
+        .then(|| unsafe {
+            ndk::native_window::NativeWindow::from_surface(
+                env.get_raw().cast(),
+                surface.as_raw().cast(),
+            )
+        })
+        .flatten()
+        .map(|window| dual_screen::NativeWindow {
+            window,
+            size: [width as u32, height as u32],
+        });
+    dual_screen::set_window(window);
+}
+
+/// A pad button while the top window has the focus.
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeTopKey")]
+pub extern "system" fn native_top_key(
+    _env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+    device: i32,
+    code: i32,
+    down: u8,
+) {
+    use winit::event::{DeviceEvent, ElementState};
+    let state = if down != 0 {
+        ElementState::Pressed
+    } else {
+        ElementState::Released
+    };
+    horizon_client::android_runtime::gamepad_event(
+        device,
+        &DeviceEvent::Button {
+            button: code as u32,
+            state,
+        },
+    );
+}
+
+/// The pad's axes (`dual_screen::AXES`) while the top window has the focus.
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeTopMotion")]
+pub extern "system" fn native_top_motion(
+    env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+    device: i32,
+    values: jni::objects::JFloatArray<'_>,
+) {
+    let mut read = [0.0; horizon_client::dual_screen::AXES.len()];
+    if env.get_float_array_region(&values, 0, &mut read).is_err() {
+        return;
+    }
+    for (axis, value) in horizon_client::dual_screen::AXES.into_iter().zip(read) {
+        horizon_client::android_runtime::gamepad_event(
+            device,
+            &winit::event::DeviceEvent::Motion {
+                axis,
+                value: f64::from(value),
+            },
+        );
+    }
+}
+
+/// Back while the top window has the focus.
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeTopBack")]
+pub extern "system" fn native_top_back(_env: JNIEnv<'_>, _activity: JObject<'_>) {
+    horizon_client::dual_screen::press_back();
+}
+
+/// The handheld's face buttons are laid out as on a Nintendo pad.
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeNintendoFace")]
+pub extern "system" fn native_nintendo_face(_env: JNIEnv<'_>, _activity: JObject<'_>, on: u8) {
+    horizon_client::dual_screen::set_nintendo_face(on != 0);
+}
+
 fn with_vibrator(f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> jni::errors::Result<()>) {
     crate::APP.with(|slot| {
         let app = slot.borrow();
@@ -887,8 +971,13 @@ pub fn display_rotation() -> i32 {
                         &[],
                     )?
                     .l()?;
-                env.call_method(manager, "getDefaultDisplay", "()Landroid/view/Display;", &[])?
-                    .l()?
+                env.call_method(
+                    manager,
+                    "getDefaultDisplay",
+                    "()Landroid/view/Display;",
+                    &[],
+                )?
+                .l()?
             } else {
                 d
             }
@@ -901,8 +990,13 @@ pub fn display_rotation() -> i32 {
                     &[],
                 )?
                 .l()?;
-            env.call_method(manager, "getDefaultDisplay", "()Landroid/view/Display;", &[])?
-                .l()?
+            env.call_method(
+                manager,
+                "getDefaultDisplay",
+                "()Landroid/view/Display;",
+                &[],
+            )?
+            .l()?
         };
         if display.is_null() {
             return Ok(0);
@@ -922,7 +1016,10 @@ pub fn apply_high_refresh_rate(preferred_hz: u16) {
             &cls,
             "applyHighRefreshRate",
             "(Landroid/app/Activity;I)V",
-            &[JValue::Object(activity), JValue::Int(i32::from(preferred_hz))],
+            &[
+                JValue::Object(activity),
+                JValue::Int(i32::from(preferred_hz)),
+            ],
         )?;
         Ok(())
     });

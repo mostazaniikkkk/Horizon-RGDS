@@ -163,7 +163,7 @@ impl PackWeather {
 
 /// A texture holding the atlas's texels under `rect` (normalised x, y, width, height), as
 /// Horizon's weather shader reads them (`weather_texel`).
-fn copy_sprite(
+pub(super) fn copy_sprite(
     device: &wgpu::Device,
     encoder: &mut wgpu::CommandEncoder,
     atlas: &wgpu::Texture,
@@ -185,7 +185,7 @@ fn copy_sprite(
         depth_or_array_layers: 1,
     };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Shader pack weather sprite"),
+        label: Some("Weather sprite"),
         size,
         mip_level_count: 1,
         sample_count: 1,

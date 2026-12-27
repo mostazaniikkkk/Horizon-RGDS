@@ -289,8 +289,8 @@ pub fn clone_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Resu
 /// behind the server thread and the render thread (`behind_server`).
 static HELPERS_BEHIND: AtomicBool = AtomicBool::new(false);
 
-/// How many nice levels a helper thread goes below the process on Linux and Android.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// How many nice levels a helper thread goes below the process on Linux.
+#[cfg(target_os = "linux")]
 const BEHIND: i32 = 10;
 
 /// From now on, the helper threads that call `behind_server` as they start
@@ -313,7 +313,40 @@ pub fn behind_server() -> bool {
     HELPERS_BEHIND.load(Ordering::Relaxed) && behind()
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// On the RG DS's four cores, ten nice levels still left a frame waiting up to 20 ms for
+/// a helper to use up its turn: 23 % of the time while new terrain loaded. A thread of the
+/// idle class gives its core up at once, and two cores' worth of time are left for them.
+#[cfg(target_os = "android")]
+fn behind() -> bool {
+    idle()
+}
+
+/// Android: the calling thread draws, or a frame waits for it. Ahead of the server thread,
+/// which starts at the same level as the render thread. Whether the OS took it.
+pub fn drawing_current() -> bool {
+    #[cfg(target_os = "android")]
+    // SAFETY: sets the calling thread's own nice value; no pointers.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS as _, 0, -16) == 0
+    }
+    #[cfg(not(target_os = "android"))]
+    false
+}
+
+/// Android: the server thread, behind the threads that draw. It starts from the render
+/// thread and would keep its level, and so would the threads it starts. Elsewhere this is
+/// `favour_current`.
+pub fn serving_current() -> bool {
+    #[cfg(target_os = "android")]
+    // SAFETY: sets the calling thread's own nice value; no pointers.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS as _, 0, -8) == 0
+    }
+    #[cfg(not(target_os = "android"))]
+    favour_current()
+}
+
+#[cfg(target_os = "linux")]
 fn behind() -> bool {
     // SAFETY: these read and set the calling thread's own nice value or
     // policy (who 0, pid 0 is the calling thread on Linux and Android); `param` lives
@@ -406,7 +439,7 @@ pub fn idle_current() -> bool {
     idle()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn idle() -> bool {
     let param = libc::sched_param { sched_priority: 0 };
     // SAFETY: sets the calling thread's own policy (pid 0); `param` lives
@@ -429,7 +462,12 @@ fn idle() -> bool {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE) != 0 }
 }
 
-#[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    windows
+)))]
 fn idle() -> bool {
     false
 }

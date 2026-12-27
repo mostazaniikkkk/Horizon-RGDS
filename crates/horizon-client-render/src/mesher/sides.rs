@@ -24,7 +24,7 @@
 //! one or two runs; elsewhere each bucket holds its opaque quads, then its
 //! cutout ones, so one pass over all of them draws the runs it drew before.
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::fast_hash::FxHashMap;
 
@@ -43,6 +43,13 @@ const BUCKETS: [Bucket; 7] = [
     Bucket::Side(1, false),
 ];
 const OTHER: usize = 2;
+/// The axis a bucket's quads lie across; `None` for the other bucket.
+pub(super) fn axis(bucket: usize) -> Option<usize> {
+    match BUCKETS[bucket] {
+        Bucket::Side(axis, _) => Some(axis),
+        Bucket::Other => None,
+    }
+}
 /// How far, in blocks, the eye must be behind a bucket's planes before the
 /// bucket is left out. The renderer computes both the eye and the section
 /// origins in `f32`, with errors far below this.
@@ -59,6 +66,21 @@ enum Bucket {
 /// Whether meshes sorted from now on put every bucket's opaque quads before
 /// any cutout ones: set by the renderer when it draws them in two passes.
 static GROUPED: AtomicBool = AtomicBool::new(cfg!(all(target_os = "android", not(test))));
+
+/// The hidden quads `Sides::runs` draws rather than start another draw. On an RG DS
+/// (Mali-G52) 32 gives 34.4 fps in a forest where 256 gives 32.2.
+static COALESCE_GAP: AtomicU32 = AtomicU32::new(if cfg!(all(target_os = "android", not(test))) {
+    32
+} else {
+    0
+});
+pub fn coalesce_gap() -> u32 {
+    COALESCE_GAP.load(Ordering::Relaxed)
+}
+/// Changes it, for A/B checks.
+pub fn set_coalesce_gap(quads: u32) {
+    COALESCE_GAP.store(quads, Ordering::Relaxed);
+}
 
 /// Sorts later meshes for two solid passes (`true`) or one.
 pub fn group_parts(on: bool) {
@@ -90,6 +112,36 @@ pub struct Sides {
     /// Per bucket facing a positive direction, its lowest plane; facing a
     /// negative one, its highest (unused for the other bucket).
     planes: [f32; 7],
+    /// Where the plants facing each diagonal (`DIAGONALS`) end among the cutout quads of
+    /// the other bucket, which hold them first; every other such quad follows.
+    plant_ends: [u32; 4],
+    /// The lowest plane of each: `x * dx + z * dz`.
+    plant_planes: [f32; 4],
+}
+
+/// The ways the quads of a crossed model (grass, flowers, kelp) face, around the compass:
+/// an eye sees the front of two, next to each other, so usually one run of quads. Half of
+/// a plant's quads face away, and on the RG DS an open sea's kelp is most of its vertices.
+const DIAGONALS: [[f32; 2]; 4] = [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]];
+
+/// The diagonal a quad that is upright and at 45 degrees faces, and its plane.
+fn diagonal(quad: &[TerrainVertex; 4]) -> Option<(usize, f32)> {
+    let p = quad.map(|v| glam::Vec3::from(v.pos));
+    let first = (p[1] - p[0]).cross(p[2] - p[0]);
+    let second = (p[2] - p[0]).cross(p[3] - p[0]);
+    let size = first.length().max(second.length());
+    if size < 1e-6 {
+        return None;
+    }
+    DIAGONALS.iter().enumerate().find_map(|(i, d)| {
+        let way = glam::Vec3::new(d[0], 0.0, d[1]) * std::f32::consts::FRAC_1_SQRT_2;
+        // Both triangles face that way, or have no area.
+        let faces = |n: glam::Vec3| n.length() < 1e-6 || n.dot(way) > n.length() * 0.9999;
+        (faces(first) && faces(second)).then(|| {
+            let at = |v: glam::Vec3| v.x * d[0] + v.z * d[1];
+            (i, p.into_iter().map(at).fold(f32::INFINITY, f32::min))
+        })
+    })
 }
 
 impl Sides {
@@ -107,6 +159,8 @@ impl Sides {
             grouped: false,
             split: false,
             planes: [0.0; 7],
+            plant_ends: [0; 4],
+            plant_planes: [0.0; 4],
         }
     }
 
@@ -119,20 +173,23 @@ impl Sides {
     /// (relative to the mesh's origin) can see the front of, nearest the
     /// start first. Empty buckets do not break a run.
     pub fn visible(&self, eye: [f32; 3], draw: impl FnMut(u32, u32)) {
-        self.visible_part_from(eye, eye[1], Part::All, draw);
+        self.visible_part_from(eye, eye[1], Part::All, true, draw);
     }
 
     /// `visible` for every eye from `eye` straight down to the height `low`: the camera and
     /// its water mirror's eye below the plane, which differ only in y. Only the quads of
     /// `part`, but every quad of a mesh whose parts are not split.
     pub fn visible_from(&self, eye: [f32; 3], low: f32, draw: impl FnMut(u32, u32)) {
-        self.visible_part_from(eye, low, Part::All, draw);
+        self.visible_part_from(eye, low, Part::All, true, draw);
     }
+    /// Without `plants`, the cutout quads that lie in no axis plane (grass, flowers and
+    /// other crossed models) are left out of a mesh whose parts are split.
     pub fn visible_part_from(
         &self,
         eye: [f32; 3],
         low: f32,
         part: Part,
+        plants: bool,
         draw: impl FnMut(u32, u32),
     ) {
         let seen = |i: usize| match BUCKETS[i] {
@@ -141,29 +198,50 @@ impl Sides {
             Bucket::Side(axis, false) => eye[axis] < self.planes[i] + MARGIN,
             Bucket::Other => true,
         };
-        self.runs(seen, part, draw);
+        let front = |i: usize| {
+            let [dx, dz] = DIAGONALS[i];
+            eye[0] * dx + eye[2] * dz > self.plant_planes[i] - 2.0 * MARGIN
+        };
+        self.runs(seen, front, part, plants, draw);
     }
 
     /// The runs of `part`'s quads facing every way.
     pub fn every(&self, part: Part, draw: impl FnMut(u32, u32)) {
-        self.runs(|_| true, part, draw);
+        self.runs(|_| true, |_| true, part, true, draw);
     }
 
     /// Calls `draw` for each run of `part`'s quads in the buckets `seen` keeps.
-    fn runs(&self, seen: impl Fn(usize) -> bool, part: Part, mut draw: impl FnMut(u32, u32)) {
+    fn runs(
+        &self,
+        seen: impl Fn(usize) -> bool,
+        front: impl Fn(usize) -> bool,
+        part: Part,
+        plants: bool,
+        mut draw: impl FnMut(u32, u32),
+    ) {
         // On Android TBDR GPUs (e.g. Mali-G52), per-draw command & tiler descriptor
         // overhead far exceeds hardware backface culling of a small gap between two
         // visible face buckets in the same `Part` (`Opaque` or `Cutout`). Coalesce
         // adjacent visible runs within the same `Part` when the intervening back-facing
         // gap is small, while never bridging across `Opaque` <-> `Cutout` boundaries.
-        const COALESCE_GAP_QUADS: u32 = if cfg!(all(target_os = "android", not(test))) {
-            256
-        } else {
-            0
-        };
+        let coalesce_gap = COALESCE_GAP.load(Ordering::Relaxed);
         let mut start = 0;
         let mut run: Option<(u32, u32)> = None;
-        for (n, &end) in self.ends.iter().enumerate() {
+        let plants_at = match (self.split, self.grouped) {
+            (false, _) => usize::MAX,
+            (true, true) => OTHER + 7,
+            (true, false) => OTHER * 2 + 1,
+        };
+        // The bucket parts, that of the plants by the way they face.
+        let parts = self.ends.iter().enumerate().flat_map(|(n, &end)| {
+            let before = if n == 0 { 0 } else { self.ends[n - 1] };
+            (0..5).filter_map(move |i| match (n == plants_at, i) {
+                (_, 4) => Some((n, None, end)),
+                (true, _) => Some((n, Some(i), before + self.plant_ends[i])),
+                _ => None,
+            })
+        });
+        for (n, way, end) in parts {
             if end == start {
                 continue;
             }
@@ -174,15 +252,16 @@ impl Sides {
                 Part::Opaque => !cutout,
                 Part::Cutout => cutout,
             };
+            let wanted = wanted && (plants || !self.split || !cutout || bucket != OTHER);
             if !wanted {
                 if let Some((first, last_end)) = run.take() {
                     draw(first, last_end - first);
                 }
-            } else if seen(bucket) {
+            } else if seen(bucket) && way.is_none_or(&front) {
                 match &mut run {
                     None => run = Some((start, end)),
                     Some((first, last_end)) => {
-                        if start - *last_end <= COALESCE_GAP_QUADS {
+                        if start - *last_end <= coalesce_gap {
                             *last_end = end;
                         } else {
                             draw(*first, *last_end - *first);
@@ -221,8 +300,11 @@ const SIDE_BUCKET: [[usize; 2]; 3] = [
 struct SortScratch {
     buckets: Vec<u8>,
     sorted: Vec<[TerrainVertex; 4]>,
-    cutouts: FxHashMap<(usize, u32), Vec<[f32; 4]>>,
+    cutouts: FxHashMap<(usize, u32), Vec<([f32; 4], u32)>>,
+    /// Cutout quads an opaque one drawn later in their plane covers (`BEHIND`).
+    covered: Vec<u32>,
     sloped_cutouts: Vec<[glam::Vec3; 4]>,
+    plants: Vec<(u8, [TerrainVertex; 4])>,
 }
 
 thread_local! {
@@ -232,7 +314,7 @@ thread_local! {
 /// The bucket of a quad: the axis plane it lies in and the side its
 /// triangles (corners 0, 1, 2 and 0, 2, 3, as the renderer draws them) face.
 #[inline]
-fn bucket(quad: &[TerrainVertex; 4]) -> usize {
+pub(super) fn bucket(quad: &[TerrainVertex; 4]) -> usize {
     let p0 = quad[0].pos;
     let p1 = quad[1].pos;
     let p2 = quad[2].pos;
@@ -268,8 +350,23 @@ pub fn sort(solid: &mut Vec<TerrainVertex>) -> Sides {
         if !grouped || !partition_safe_classified(solid, &mut scratch, has_opaque, has_cutout) {
             return sort_legacy_classified(solid, &mut scratch, has_cutout);
         }
+        put_behind(solid, &scratch);
         sort_parts_classified(solid, true, &mut scratch, has_cutout)
     })
+}
+/// How far, in blocks, a cutout quad goes behind the opaque one that covers it. Seagrass moved
+/// aside by a quarter of a block lies right in the next block's face, which hid it by being
+/// drawn later; one such plant would keep its whole section from drawing opaque quads first.
+const BEHIND: f32 = 1.0 / 1024.0;
+fn put_behind(solid: &mut [TerrainVertex], scratch: &SortScratch) {
+    let quads = solid.as_chunks_mut::<4>().0;
+    for i in scratch.covered.iter().map(|&i| i as usize) {
+        if let Bucket::Side(axis, positive) = BUCKETS[usize::from(scratch.buckets[i])] {
+            for v in &mut quads[i] {
+                v.pos[axis] += if positive { -BEHIND } else { BEHIND };
+            }
+        }
+    }
 }
 
 fn classify_quads(solid: &[TerrainVertex], buckets: &mut Vec<u8>) -> (bool, bool) {
@@ -300,7 +397,7 @@ fn partition_safe(solid: &[TerrainVertex]) -> bool {
 }
 
 // Coplanar overlays need model order. A later opaque quad must not be moved
-// before an overlapping cutout. Nonplanar meshes and expensive proofs
+// before an overlapping cutout, unless that one can go `BEHIND` it (`covered`). Nonplanar meshes and expensive proofs
 // conservatively retain their original ordering and single shader.
 fn partition_safe_classified(
     solid: &[TerrainVertex],
@@ -308,6 +405,8 @@ fn partition_safe_classified(
     has_opaque: bool,
     has_cutout: bool,
 ) -> bool {
+    // Before any return: `put_behind` reads it for this mesh.
+    scratch.covered.clear();
     if !has_opaque || !has_cutout {
         return true;
     }
@@ -320,14 +419,33 @@ fn partition_safe_classified(
     scratch.sloped_cutouts.clear();
     let mut seen_axis_cutout = false;
     let mut comparisons = 0;
-    for (q, &b_u8) in quads.iter().zip(&scratch.buckets) {
+    for (i, (q, &b_u8)) in quads.iter().zip(&scratch.buckets).enumerate() {
         let b = usize::from(b_u8);
         let Bucket::Side(axis, _) = BUCKETS[b] else {
             let points = q.map(|v| glam::Vec3::from(v.pos));
             let normal = (points[1] - points[0]).cross(points[2] - points[0]);
             let tolerance = normal.length() * 1e-5;
             if tolerance <= 1e-12 || normal.dot(points[3] - points[0]).abs() > tolerance {
-                return false;
+                if opaque(q) {
+                    return false;
+                }
+                // A flowing fluid's surface, in most caves: two triangles, each of which an
+                // opaque quad could cover only in its own plane, level or sloped.
+                for t in [[0, 1, 2], [0, 2, 3]] {
+                    let [a, b, d] = t.map(|i| points[i]);
+                    if a.y == b.y && b.y == d.y {
+                        let (low, high) = (a.min(b).min(d), a.max(b).max(d));
+                        let level = if a.y == 0.0 { 0 } else { a.y.to_bits() };
+                        for side in SIDE_BUCKET[1] {
+                            let rects = scratch.cutouts.entry((side, level)).or_default();
+                            rects.push(([low.z, low.x, high.z, high.x], u32::MAX));
+                        }
+                        seen_axis_cutout = true;
+                    } else {
+                        scratch.sloped_cutouts.push([a, b, d, d]);
+                    }
+                }
+                continue;
             }
             if !opaque(q) {
                 scratch.sloped_cutouts.push(points);
@@ -367,7 +485,7 @@ fn partition_safe_classified(
                 q[0].pos[u].max(q[1].pos[u]).max(q[2].pos[u]).max(q[3].pos[u]),
                 q[0].pos[v].max(q[1].pos[v]).max(q[2].pos[v]).max(q[3].pos[v]),
             ];
-            scratch.cutouts.entry(key).or_default().push(rect);
+            scratch.cutouts.entry(key).or_default().push((rect, i as u32));
             seen_axis_cutout = true;
         } else if seen_axis_cutout {
             let p = q[0].pos[axis];
@@ -383,13 +501,22 @@ fn partition_safe_classified(
                     q[0].pos[u].max(q[1].pos[u]).max(q[2].pos[u]).max(q[3].pos[u]),
                     q[0].pos[v].max(q[1].pos[v]).max(q[2].pos[v]).max(q[3].pos[v]),
                 ];
-                for a in previous {
+                let over = |a: &[f32; 4], b: &[f32; 4]| {
+                    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+                };
+                for (a, at) in previous {
                     comparisons += 1;
-                    if comparisons > 32768
-                        || (a[0] < rect[2] && rect[0] < a[2] && a[1] < rect[3] && rect[1] < a[3])
-                    {
+                    if comparisons > 32768 {
                         return false;
                     }
+                    if !over(a, &rect) || scratch.covered.contains(at) {
+                        continue;
+                    }
+                    // Behind the opaque quad, it must not get behind another cutout it lies on.
+                    if *at == u32::MAX || previous.iter().any(|(b, n)| n != at && over(a, b)) {
+                        return false;
+                    }
+                    scratch.covered.push(*at);
                 }
             }
         }
@@ -438,6 +565,7 @@ fn sort_parts_classified(
         }
         counts[b] += 1;
     }
+    let (mut plant_ends, mut plant_planes) = ([0; 4], [0.0; 4]);
     let mut slot_ends = [0u32; 14];
     let mut total = 0;
     for (end, count) in slot_ends.iter_mut().zip(slot_counts) {
@@ -473,6 +601,9 @@ fn sort_parts_classified(
                         }
                     });
                 }
+                if is_cutout && b == OTHER {
+                    (plant_ends, plant_planes) = sort_plants(slice, &mut scratch.plants);
+                }
                 start = end;
             }
         }
@@ -484,7 +615,34 @@ fn sort_parts_classified(
         grouped,
         split: true,
         planes,
+        plant_ends,
+        plant_planes,
     }
+}
+
+/// Puts the quads facing each diagonal together, in order, ahead of the rest.
+fn sort_plants(
+    quads: &mut [[TerrainVertex; 4]],
+    kept: &mut Vec<(u8, [TerrainVertex; 4])>,
+) -> ([u32; 4], [f32; 4]) {
+    let (mut ends, mut planes) = ([0; 4], [f32::INFINITY; 4]);
+    kept.clear();
+    kept.extend(quads.iter().map(|quad| match diagonal(quad) {
+        Some((i, plane)) => {
+            ends[i] += 1;
+            planes[i] = planes[i].min(plane);
+            (i as u8, *quad)
+        }
+        None => (4, *quad),
+    }));
+    kept.sort_by_key(|(way, _)| *way);
+    for (to, (_, quad)) in quads.iter_mut().zip(kept.iter()) {
+        *to = *quad;
+    }
+    for i in 1..4 {
+        ends[i] += ends[i - 1];
+    }
+    (ends, planes)
 }
 
 #[cfg(test)]
@@ -560,12 +718,114 @@ fn sort_legacy_classified(
         grouped: false,
         split: false,
         planes,
+        plant_ends: [0; 4],
+        plant_planes: [0.0; 4],
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Seagrass in the plane of the next block's face, which is drawn later, goes behind it.
+    #[test]
+    fn a_covered_cutout_goes_behind() {
+        let side = |z: f32, layer| {
+            let p = [[9.0, 13.0, z], [9.0, 12.0, z], [9.0, 12.0, z + 1.0], [9.0, 13.0, z + 1.0]];
+            p.map(|p| TerrainVertex::new(p, [0.0, 0.0], layer, 0xFFFF_FFFF, 0))
+        };
+        let (grass, stone) = (side(5.25, 3), side(5.0, 1 | OPAQUE_LAYER));
+        let facing = |q: &[TerrainVertex; 4]| match BUCKETS[bucket(q)] {
+            Bucket::Side(0, positive) => positive,
+            _ => panic!("an x face"),
+        };
+        // One scratch for all, as a meshing worker has.
+        let mut scratch = SortScratch::default();
+        let mut sorted = |mut solid: Vec<TerrainVertex>| {
+            let (opaque, cutout) = classify_quads(&solid, &mut scratch.buckets);
+            assert!(partition_safe_classified(&solid, &mut scratch, opaque, cutout));
+            put_behind(&mut solid, &scratch);
+            solid
+        };
+        let solid = sorted([grass, stone].concat());
+        let at = |layer: u16| solid.iter().find(|v| v.layer == layer).unwrap().pos[0];
+        assert_eq!(at(1 | OPAQUE_LAYER), 9.0);
+        assert_eq!(at(3), if facing(&grass) { 9.0 - BEHIND } else { 9.0 + BEHIND });
+        // The next mesh has nothing covered, and may be shorter.
+        assert_eq!(sorted(stone.to_vec())[0].pos[0], 9.0);
+        assert!(sorted(Vec::new()).is_empty());
+        // Drawn after it, the grass was seen: it stays.
+        let solid = sorted([stone, grass].concat());
+        assert!(solid.iter().all(|v| v.pos[0] == 9.0));
+        // On another cutout, which it would get behind too.
+        assert!(!partition_safe(&[side(5.5, 4), grass, stone].concat()));
+    }
+
+    /// Lava flowing through a cave does not keep the plants above it from their own pass,
+    /// unless an opaque quad drawn later lies in the plane of one of its triangles.
+    #[test]
+    fn a_sloping_fluid_is_partitioned() {
+        let quad = |p: [[f32; 3]; 4], layer| {
+            p.map(|p| TerrainVertex::new(p, [0.0, 0.0], layer, 0xFFFF_FFFF, 0))
+        };
+        let level = 8.999;
+        let lava = quad([[2.0, level, 2.0], [2.0, level, 3.0], [3.0, level, 3.0], [3.0, 8.5, 2.0]], 3);
+        let top = |y: f32| {
+            let p = [[2.0, y, 2.0], [2.0, y, 3.0], [3.0, y, 3.0], [3.0, y, 2.0]];
+            quad(p, 1 | OPAQUE_LAYER)
+        };
+        assert!(partition_safe(&[lava, top(8.0)].concat()));
+        assert!(!partition_safe(&[lava, top(level)].concat()));
+        assert!(partition_safe(&[top(level), lava].concat()));
+        let slope = [[3.0, 8.5, 2.0], [2.0, level, 2.0], [3.0, level, 3.0], [3.0, level, 3.0]];
+        assert!(!partition_safe(&[lava, quad(slope, 1 | OPAQUE_LAYER)].concat()));
+    }
+
+    /// Plants seen from all around: every quad with its front to the eye is drawn, and
+    /// from outside the section only those facing the two near diagonals are.
+    #[test]
+    fn plants_facing_away_are_left_out() {
+        let mut solid = Vec::new();
+        let vertex = |p: [f32; 3]| TerrainVertex::new(p, [0.0, 0.0], 3, 0xFFFF_FFFF, 0);
+        for i in 0..400usize {
+            let (x, z) = ((i * 7 % 16) as f32 + 0.1, (i * 11 % 16) as f32 - 0.2);
+            let y = (i * 5 % 16) as f32;
+            for (a, b) in [((0.15, 0.15), (0.85, 0.85)), ((0.15, 0.85), (0.85, 0.15))] {
+                let q = [
+                    [x + a.0, y + 1.0, z + a.1],
+                    [x + a.0, y, z + a.1],
+                    [x + b.0, y, z + b.1],
+                    [x + b.0, y + 1.0, z + b.1],
+                ];
+                solid.extend(q.map(vertex));
+                solid.extend([q[3], q[2], q[1], q[0]].map(vertex));
+            }
+        }
+        // Something else in the bucket, seen from everywhere.
+        solid.extend([[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [0.0, 0.0, 1.0]].map(vertex));
+        for grouped in [true, false] {
+            let mut solid = solid.clone();
+            let sides = sort_parts(&mut solid, grouped);
+            let quads = solid.as_chunks::<4>().0;
+            assert_eq!(quads.len(), 1601);
+            for i in 0..64 {
+                let turn = i as f32 * 0.7;
+                let reach = [3.0, 12.0, 60.0][i % 3];
+                let eye = [8.0 + reach * turn.cos(), 9.0, 8.0 + reach * turn.sin()];
+                let mut drawn = vec![false; quads.len()];
+                sides.visible(eye, |first, n| {
+                    drawn[first as usize..(first + n) as usize].fill(true);
+                });
+                for (q, &drawn) in quads.iter().zip(&drawn) {
+                    let p = q.map(|v| glam::Vec3::from(v.pos));
+                    let n = (p[1] - p[0]).cross(p[2] - p[0]);
+                    assert!(drawn || n.dot(glam::Vec3::from(eye) - p[0]) <= 0.0, "{eye:?}");
+                }
+                let n = drawn.iter().filter(|&&d| d).count();
+                assert!(drawn.contains(&true) && (reach < 60.0 || n <= 1601 * 3 / 4 + 1), "{n}");
+            }
+        }
+    }
 
     #[test]
     fn coplanar_overlay_order_requires_the_original_path_only_when_it_changes() {
@@ -583,7 +843,9 @@ mod tests {
         let opaque_then_cutout = [face(OPAQUE_LAYER | 1), face(2)].concat();
         assert!(partition_safe(&opaque_then_cutout));
         let mut cutout_then_opaque = [face(2), face(OPAQUE_LAYER | 1)].concat();
-        assert!(!partition_safe(&cutout_then_opaque));
+        // The opaque one still wins, by depth (`a_covered_cutout_goes_behind`).
+        assert!(partition_safe(&cutout_then_opaque));
+        assert!(!partition_safe(&[face(3), face(2), face(OPAQUE_LAYER | 1)].concat()));
         let sides = sort_legacy(&mut cutout_then_opaque);
         assert!(!sides.can_partition());
         assert_eq!(cutout_then_opaque[0].layer, 2);
@@ -741,6 +1003,40 @@ mod tests {
     }
 
     #[test]
+    fn far_plants_are_left_out_and_nothing_else_is() {
+        const GROUND: u16 = OPAQUE_LAYER | 1;
+        const FENCE: u16 = 2;
+        const GRASS: u16 = 3;
+        let crossed = [
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [1.0, 2.0, 1.0],
+            [0.0, 2.0, 0.0],
+        ];
+        for grouped in [false, true] {
+            let mut solid = cube([0.0; 3], GROUND);
+            solid.extend(quad(crossed, GRASS));
+            solid.extend(cube([4.0, 0.0, 4.0], FENCE));
+            let sides = sort_parts(&mut solid, grouped);
+            let drawn = |part, plants| {
+                let mut layers = Vec::new();
+                sides.visible_part_from([90.0, 20.0, 90.0], 20.0, part, plants, |first, count| {
+                    let quads = first as usize * 4..(first + count) as usize * 4;
+                    layers.extend(solid[quads].iter().step_by(4).map(|v| v.layer));
+                });
+                layers.sort_unstable();
+                layers
+            };
+            // The eye sees three faces of each block.
+            assert_eq!(drawn(Part::Cutout, true), [FENCE, FENCE, FENCE, GRASS]);
+            assert_eq!(drawn(Part::Cutout, false), [FENCE; 3]);
+            assert_eq!(drawn(Part::Opaque, false), [GROUND; 3]);
+            let all = [FENCE, FENCE, FENCE, GROUND, GROUND, GROUND];
+            assert_eq!(drawn(Part::All, false), all);
+        }
+    }
+
+    #[test]
     fn runs_merge_across_hidden_and_empty_buckets() {
         let mut solid = cube([0.0; 3], 0);
         let sides = sort(&mut solid);
@@ -762,7 +1058,7 @@ mod tests {
         let sides = sort(&mut solid);
         let both = |eye: [f32; 3], low: f32| {
             let mut out = Vec::new();
-            sides.visible_part_from(eye, low, Part::All, |first, count| out.push((first, count)));
+            sides.visible_part_from(eye, low, Part::All, true, |first, count| out.push((first, count)));
             out
         };
         // Above the block: +X, +Z and +Y; with the mirror's eye below it, -Y too.
@@ -807,7 +1103,7 @@ mod tests {
             for eye in [[20.0, 30.0, -10.0], [-5.0, 1.0, 4.0], [5.0, 3.0, 7.0]] {
                 let quads = |part| {
                     let mut out = Vec::new();
-                    sides.visible_part_from(eye, eye[1], part, |first, count| {
+                    sides.visible_part_from(eye, eye[1], part, true, |first, count| {
                         out.extend(
                             layers[first as usize..(first + count) as usize]
                                 .iter()
@@ -848,7 +1144,7 @@ mod tests {
             // Two passes: from above a corner, each part is one or two runs.
             if grouped {
                 let mut count = 0;
-                sides.visible_part_from([20.0, 30.0, -10.0], 30.0, Part::Opaque, |_, _| count += 1);
+                sides.visible_part_from([20.0, 30.0, -10.0], 30.0, Part::Opaque, true, |_, _| count += 1);
                 assert_eq!(count, 2);
             }
         }

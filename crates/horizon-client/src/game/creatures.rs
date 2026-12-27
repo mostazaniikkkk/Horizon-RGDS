@@ -5964,12 +5964,92 @@ impl Game<'_> {
             }
         }
     }
+    /// A mob's model with everything it wears and holds, in its pose of this frame.
+    fn mob_model_geometry(
+        &self,
+        mob: &Mob,
+        layers_only: bool,
+        camera: glam::DVec3,
+        alpha: f64,
+        packed: u32,
+        out: &mut Vec<Vertex>,
+    ) {
+        let atlas = &self.gui.atlas;
+        let lookup = |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
+        let is_player = &*mob.kind.id == "minecraft:player";
+        if mob.species() == Species::SulfurCube && !horizon_client::mobs::trader::is_invisible(mob)
+        {
+            self.sulfur_cube_body_geometry(
+                mob,
+                alpha as f32,
+                horizon_client::mobs::render::base_transform(mob, alpha as f32, camera),
+                packed,
+                out,
+            );
+        }
+        // Other players on a server: PlayerRenderer's HumanoidArmorLayer.
+        let armor = if is_player {
+            self.worn_armor_layers(mob)
+        } else {
+            Vec::new()
+        };
+        let body = out.len();
+        let render = if layers_only {
+            horizon_client::mobs::render::render_layers
+        } else {
+            horizon_client::mobs::render::render_with
+        };
+        render(
+            mob,
+            alpha as f32,
+            camera,
+            &lookup,
+            packed,
+            self.res.mob_data(),
+            &armor,
+            out,
+        );
+        // HDR output: mobs that are light shine by their kind, as blocks do (entity.wgsl
+        // fs_hdr_mark); a tier's window lifts only their bright texels.
+        if let Some(tier) = match mob.species() {
+            Species::Blaze => Some(horizon_client::mesher::BRIGHT),
+            Species::MagmaCube | Species::GlowSquid => Some(horizon_client::mesher::LOW),
+            _ => None,
+        } {
+            for v in &mut out[body..] {
+                v.layer |= u32::from(tier) << 16;
+            }
+        }
+        if is_player {
+            // PlayerRenderer's CapeLayer, WingsLayer, ParrotOnShoulderLayer
+            // and SpinAttackEffectLayer. Only the cape hides with the body;
+            // the others have no `isInvisible` check.
+            let chest = mob.extra.chest.as_deref();
+            if !layers_only {
+                self.player_cape_geometry(mob, chest, camera, alpha as f32, packed, out);
+            }
+            if let Some((_, name)) = self
+                .remote_player_names()
+                .into_iter()
+                .find(|(id, _)| *id == mob.id)
+            {
+                self.player_ears_geometry(mob, &name, camera, alpha as f32, packed, out);
+            }
+            self.player_elytra_geometry(mob, chest, camera, alpha as f32, packed, out);
+            self.shoulder_parrots_geometry(mob, camera, alpha as f32, packed, out);
+            self.spin_attack_geometry(mob, camera, alpha as f32, packed, out);
+            self.stuck_in_body_geometry(mob, mob.id as i32, camera, alpha as f32, packed, out);
+        }
+        // CustomHeadLayer (a pumpkin, skull or head item) included.
+        self.mob_block_geometry(mob, camera, alpha, packed, out);
+    }
     /// Mob models and projectiles for the entity pass.
     pub(super) fn mob_geometry(&self, camera: glam::DVec3, alpha: f64, out: &mut Vec<Vertex>) {
         let atlas = &self.gui.atlas;
         let lookup = |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
         let scale = self.view_scale();
         self.rendered_mobs.set(0);
+        self.distant_mobs.borrow_mut().begin_frame();
         for mob in &self.mobs {
             let entity_start = out.len();
             let outline = self.mob_outline(mob);
@@ -6045,72 +6125,24 @@ impl Game<'_> {
                 let block = horizon_client::mobs::aquatic::glow_squid_block_light(mob, lit);
                 packed = (packed & 0xFF) | ((block * 16) << 8);
             }
-            if mob.species() == Species::SulfurCube
-                && !horizon_client::mobs::trader::is_invisible(mob)
-            {
-                self.sulfur_cube_body_geometry(
-                    mob,
-                    alpha as f32,
-                    horizon_client::mobs::render::base_transform(mob, alpha as f32, camera),
-                    packed,
-                    out,
-                );
-            }
-            // Other players on a server: PlayerRenderer's HumanoidArmorLayer.
-            let armor = if is_player {
-                self.worn_armor_layers(mob)
-            } else {
-                Vec::new()
-            };
-            let body = out.len();
-            let render = if layers_only {
-                horizon_client::mobs::render::render_layers
-            } else {
-                horizon_client::mobs::render::render_with
-            };
-            render(
-                mob,
-                alpha as f32,
-                camera,
-                &lookup,
-                packed,
-                self.res.mob_data(),
-                &armor,
-                out,
-            );
-            // HDR output: mobs that are light shine by their kind, as blocks do (entity.wgsl
-            // fs_hdr_mark); a tier's window lifts only their bright texels.
-            if let Some(tier) = match mob.species() {
-                Species::Blaze => Some(horizon_client::mesher::BRIGHT),
-                Species::MagmaCube | Species::GlowSquid => Some(horizon_client::mesher::LOW),
-                _ => None,
-            } {
-                for v in &mut out[body..] {
-                    v.layer |= u32::from(tier) << 16;
+            // A distant mob keeps its last pose for a few frames, moved to where it is now.
+            let pose = (!is_player && outline.is_none())
+                .then(|| self.distant_pose(mob, d.length(), edge, alpha, packed))
+                .flatten();
+            let offset = super::distant_mobs::mob_offset(mob, camera, alpha);
+            let reused = pose.is_some_and(|pose| {
+                self.distant_mobs
+                    .borrow_mut()
+                    .reuse(mob.id, pose, offset, out)
+            });
+            if !reused {
+                self.mob_model_geometry(mob, layers_only, camera, alpha, packed, out);
+                if let Some(pose) = pose {
+                    self.distant_mobs
+                        .borrow_mut()
+                        .keep(mob.id, pose, offset, &out[entity_start..]);
                 }
             }
-            if is_player {
-                // PlayerRenderer's CapeLayer, WingsLayer, ParrotOnShoulderLayer
-                // and SpinAttackEffectLayer. Only the cape hides with the body;
-                // the others have no `isInvisible` check.
-                let chest = mob.extra.chest.as_deref();
-                if !layers_only {
-                    self.player_cape_geometry(mob, chest, camera, alpha as f32, packed, out);
-                }
-                if let Some((_, name)) = self
-                    .remote_player_names()
-                    .into_iter()
-                    .find(|(id, _)| *id == mob.id)
-                {
-                    self.player_ears_geometry(mob, &name, camera, alpha as f32, packed, out);
-                }
-                self.player_elytra_geometry(mob, chest, camera, alpha as f32, packed, out);
-                self.shoulder_parrots_geometry(mob, camera, alpha as f32, packed, out);
-                self.spin_attack_geometry(mob, camera, alpha as f32, packed, out);
-                self.stuck_in_body_geometry(mob, mob.id as i32, camera, alpha as f32, packed, out);
-            }
-            // CustomHeadLayer (a pumpkin, skull or head item) included.
-            self.mob_block_geometry(mob, camera, alpha, packed, out);
             if let Some(rgb) = outline {
                 self.mark_outline(&out[entity_start..], rgb);
                 if mob.invisible {

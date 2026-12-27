@@ -218,7 +218,7 @@ fn faded(code: u32, local: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> bool {
 // `previous`, columns not complete yet): near water lies a little below a
 // tile's (vanilla's fluid corner heights), and under a smaller step the
 // tile's drew over it, two waters, opaque. A tile's UV step is 1/32, a
-// section's 1/32768 (`terrain_uv`).
+// section's 1/2048 (`terrain_uv`).
 fn fade_depth(clip: vec4<f32>, w: f32) -> vec4<f32> {
     if TERRAIN_FULLY_VISIBLE { return clip; }
     let code = fade_code(w);
@@ -262,7 +262,7 @@ fn sample_lightmap(sky: f32, block: f32) -> vec4<f32> {
         clamp(uv / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)), 0.0);
 }
 // mesher.rs's TerrainVertex holds the UV in fixed point; the instance's
-// origin.w is the step: 1/32768 per unit for sections (a power of two on an
+// origin.w is the step: 1/2048 per unit for sections (a power of two on an
 // integer below 2^24, so it decodes exactly), 1/32 per block for distant
 // terrain tiles (TerrainVertex::tiled). A fading tile negates it past its
 // dither code (gfx/lod.rs's `instance`): the step is the fraction either way.

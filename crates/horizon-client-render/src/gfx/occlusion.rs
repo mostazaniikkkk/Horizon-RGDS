@@ -499,6 +499,7 @@ impl Worker {
         std::thread::Builder::new()
             .name("occlusion".into())
             .spawn(move || {
+                horizon_threads::drawing_current();
                 let mut columns = Columns::new(min_y, sections);
                 let (mut vis, mut queue) = (Vec::new(), VecDeque::new());
                 while let Ok(mut job) = job_rx.recv() {

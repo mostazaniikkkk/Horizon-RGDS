@@ -7,6 +7,7 @@ use std::time::Instant;
 pub use crate::settings::Opt;
 
 use crate::{
+    aim_assist::AimAssist,
     gamepad::{self, GlyphStyle},
     hud::{HudAtlas, HudBatch, rgba},
     keybinds::{self, CATEGORIES, KeyBinds, MAPPINGS},
@@ -320,6 +321,7 @@ impl Opt {
             Opt::PadToggleSneak => "horizon.options.sneak_button",
             Opt::PadMoveDeadzone => "horizon.options.move_deadzone",
             Opt::PadLookDeadzone => "horizon.options.look_deadzone",
+            Opt::PadAimAssist => "horizon.options.aim_assist",
             Opt::PadGlyphs => "horizon.options.button_glyphs",
             Opt::PadMenuNav => "horizon.options.menu_navigation",
             Opt::PadKeyboard => "horizon.options.on_screen_keyboard",
@@ -961,8 +963,13 @@ impl Opt {
                 gamepad::Lightbar::Dimension => "horizon.options.lightbar.dimension",
                 gamepad::Lightbar::Off => "options.off",
             }),
+            Opt::PadAimAssist => tr(match s.controller.aim_assist {
+                AimAssist::Off => "options.off",
+                AimAssist::Light => "horizon.options.aim_assist.light",
+                AimAssist::Medium => "horizon.options.aim_assist.medium",
+            }),
             Opt::PadGlyphs => tr(match s.controller.glyphs {
-                GlyphStyle::Auto => "horizon.options.glyphs.auto",
+                GlyphStyle::Auto | GlyphStyle::RgDs => "horizon.options.glyphs.auto",
                 GlyphStyle::Xbox => "horizon.options.glyphs.xbox",
                 GlyphStyle::PlayStation => "horizon.options.glyphs.playstation",
                 GlyphStyle::Nintendo => "horizon.options.glyphs.nintendo",
@@ -1309,6 +1316,13 @@ impl Opt {
                     .position(|l| *l == s.controller.lightbar)
                     .unwrap_or(0) as u8;
                 s.controller.lightbar = all[usize::from(next(i, 3))];
+            }
+            Opt::PadAimAssist => {
+                let i = AimAssist::ALL
+                    .iter()
+                    .position(|a| *a == s.controller.aim_assist)
+                    .unwrap_or(0) as u8;
+                s.controller.aim_assist = AimAssist::ALL[usize::from(next(i, 3))];
             }
             Opt::PadGlyphs => {
                 let i = GlyphStyle::ALL
@@ -2712,6 +2726,7 @@ impl OptionsUi {
                 rows
             }
             Page::Controls => {
+                let touch = cfg!(target_os = "android") && !crate::dual_screen::console();
                 let mut rows = vec![Row::Buttons(
                     button(
                         0.0,
@@ -2729,7 +2744,9 @@ impl OptionsUi {
                     )),
                 )];
                 #[cfg(target_os = "android")]
-                rows.insert(0, Row::Big(Opt::AndroidInputMode));
+                if touch {
+                    rows.insert(0, Row::Big(Opt::AndroidInputMode));
+                }
                 let controls = vanilla_control_options();
                 #[cfg(target_os = "android")]
                 let controls = {
@@ -2742,30 +2759,19 @@ impl OptionsUi {
                     button(
                         0.0,
                         0.0,
-                        if cfg!(target_os = "android") {
-                            150.0
-                        } else {
-                            310.0
-                        },
+                        if touch { 150.0 } else { 310.0 },
                         Text::literal("Controller Settings..."),
                         Act::Push(Page::Controller),
                     ),
-                    {
-                        #[cfg(target_os = "android")]
-                        {
-                            Some(button(
-                                0.0,
-                                0.0,
-                                150.0,
-                                Text::literal("Touch Controls..."),
-                                Act::Push(Page::Touch),
-                            ))
-                        }
-                        #[cfg(not(target_os = "android"))]
-                        {
-                            None
-                        }
-                    },
+                    touch.then(|| {
+                        button(
+                            0.0,
+                            0.0,
+                            150.0,
+                            Text::literal("Touch Controls..."),
+                            Act::Push(Page::Touch),
+                        )
+                    }),
                 ));
                 self.filter_option_rows(rows)
             }
@@ -2838,6 +2844,7 @@ impl OptionsUi {
                     Opt::PadInvertY,
                     Opt::PadMoveDeadzone,
                     Opt::PadLookDeadzone,
+                    Opt::PadAimAssist,
                     Opt::PadGlyphs,
                     Opt::PadMenuNav,
                     Opt::PadKeyboard,
@@ -2875,7 +2882,16 @@ impl OptionsUi {
                         Act::Push(Page::Controls),
                     )),
                 )];
-                rows.extend(pairs(&ACCESSIBILITY_OPTIONS[1..]));
+                // The margins keep the HUD clear of a phone's cutout.
+                let options: Vec<Opt> = ACCESSIBILITY_OPTIONS[1..]
+                    .iter()
+                    .copied()
+                    .filter(|opt| {
+                        !crate::dual_screen::console()
+                            || !matches!(opt, Opt::TouchHorizontalMargin | Opt::TouchVerticalMargin)
+                    })
+                    .collect();
+                rows.extend(pairs(&options));
                 rows
             }
             Page::Font => pairs(&[Opt::ForceUnicode, Opt::JapaneseGlyphs]),

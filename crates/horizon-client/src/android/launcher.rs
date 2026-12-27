@@ -801,6 +801,8 @@ impl ApplicationHandler for Launcher {
                 Ok(())
             }
             WindowEvent::Touch(touch) => self.touch_event(events, touch),
+            // Our own top window took the focus and forwards the pad.
+            WindowEvent::Focused(false) if horizon_client::dual_screen::active() => Ok(()),
             WindowEvent::Focused(false) => {
                 crate::diagnostics::heartbeat("launcher_background", || serde_json::json!({}));
                 horizon_client::android_runtime::clear_gamepads();
@@ -908,6 +910,9 @@ impl ApplicationHandler for Launcher {
                 }
                 Err(error) => format!("Diagnostic export failed: {error}"),
             };
+        }
+        if horizon_client::dual_screen::take_back() {
+            self.request_back();
         }
         crate::platform::poll_gamepad_connections();
         if let Err(error) = self.controller_frame(events) {

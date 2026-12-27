@@ -511,3 +511,42 @@ fn weather_color(in: Out) -> vec4<f32> {
                 linear_fog(in.cylindrical, globals.fog.z, globals.fog.w));
     return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
 }
+
+// The RG DS's own weather (Mali-G52, one core). Some ten sheets of rain cover the whole
+// screen and 98 % of their pixels are clear, so what counts is the cost of a clear pixel:
+// here it is one read of the sprite, alone in a texture of its own that repeats, with none
+// of the arithmetic of weather_texel. The picture is fs_weather's.
+@group(1) @binding(2) var weather_sprite: texture_2d<f32>;
+@group(1) @binding(3) var weather_sampler: sampler;
+struct G52Weather {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    // rgb: the light; a: the column's fade.
+    @location(1) color: vec4<f32>,
+    // How far into the environmental and render-distance fog, unclamped, so linear_fog's
+    // result at each pixel is a clamp away.
+    @location(2) fog: vec2<f32>,
+}
+@vertex fn vs_weather_g52(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
+    @location(3) animation: vec4<f32>,
+    @location(4) bases: vec4<u32>, @location(5) color: vec4<f32>,
+    @location(6) light: vec4<u32>, @location(7) snow: u32) -> G52Weather {
+    var out: G52Weather;
+    out.clip = globals.view_proj * vec4(position, 1.0);
+    let spherical = length(position);
+    let cylindrical = max(length(position.xz), abs(position.y));
+    out.uv = uv + weather_phase(animation, bases, snow, weather_time.values);
+    out.fog = vec2((spherical - globals.fog.x) / max(globals.fog.y - globals.fog.x, 1e-4),
+        (cylindrical - globals.fog.z) / max(globals.fog.w - globals.fog.z, 1e-4));
+    let l = vec2(max(f32(light.y), dynamic_block_light(position)), f32(light.x));
+    let lm = textureSampleLevel(lightmap, lightmap_sampler,
+        clamp(l / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)), 0.0);
+    out.color = vec4(color.rgb * lm.rgb, color.a);
+    return out;
+}
+@fragment fn fs_weather_g52(in: G52Weather) -> @location(0) vec4<f32> {
+    let color = textureSampleLevel(weather_sprite, weather_sampler, in.uv, 0.0) * in.color;
+    if color.a < 0.1 { discard; }
+    let f = clamp(max(in.fog.x, in.fog.y), 0.0, 1.0);
+    return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
+}

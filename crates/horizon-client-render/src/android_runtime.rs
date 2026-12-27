@@ -39,6 +39,11 @@ pub fn configure_input(mode: InputMode) {
     }
 }
 pub fn note_input(kind: InputMode) -> bool {
+    // The bottom screen is a companion panel: tapping it while steering must not
+    // drop the held sticks and buttons.
+    if kind == InputMode::Touch && crate::dual_screen::active() {
+        return false;
+    }
     let mut input = INPUT_MODE.lock().unwrap();
     if input.0 != InputMode::Auto && input.0 != kind {
         return false;
@@ -56,6 +61,7 @@ pub fn gamepad_event(id: i32, event: &winit::event::DeviceEvent) -> bool {
         match *event {
             DeviceEvent::Motion { axis, value } => devices.axis(id, axis, value),
             DeviceEvent::Button { button, state } => {
+                let button = crate::dual_screen::face_code(button);
                 devices.key(id, button, state == ElementState::Pressed)
             }
             DeviceEvent::Removed => {

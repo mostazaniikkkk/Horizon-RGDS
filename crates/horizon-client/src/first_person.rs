@@ -48,6 +48,13 @@ pub enum ItemPose {
     },
 }
 
+/// Vanilla places the hands for a wide window: at 4:3 the same offset runs off the side.
+/// The part of `x`, an offset from the middle, to take back so it sits as far across the
+/// picture as at 16:9.
+pub fn narrow_shift(x: f32, aspect: f32) -> f32 {
+    x * ((aspect * 9.0 / 16.0).min(1.0) - 1.0)
+}
+
 /// `submitArmWithItem`: the pose of an item in the hand on the `left` or
 /// right arm, before the model transform. Only the main hand's charged
 /// crossbow is turned aside.

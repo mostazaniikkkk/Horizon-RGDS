@@ -5,6 +5,7 @@
 //! bindings, deadzones and the look curve, button edges from successive pad
 //! states, and `horizon-controller.txt`, kept next to `options.txt` so that
 //! file stays exactly vanilla's. The game reads the pads with gilrs.
+use crate::aim_assist::AimAssist;
 use std::{collections::BTreeMap, fs, path::Path};
 
 pub const FILE: &str = "horizon-controller.txt";
@@ -87,6 +88,10 @@ impl Button {
             GlyphStyle::Nintendo => [
                 "B", "A", "Y", "X", "L", "R", "ZL", "ZR", "−", "+", "LS", "RS", "↑", "↓", "←", "→",
             ][i],
+            GlyphStyle::RgDs => [
+                "A", "B", "Y", "X", "L1", "R1", "L2", "R2", "Select", "Start", "L3", "R3", "↑",
+                "↓", "←", "→",
+            ][i],
             GlyphStyle::Xbox | GlyphStyle::Auto => [
                 "A", "B", "X", "Y", "LB", "RB", "LT", "RT", "View", "Menu", "LS", "RS", "↑", "↓",
                 "←", "→",
@@ -110,7 +115,7 @@ impl Button {
                 [222, 145, 205],
                 [92, 205, 170],
             ][face],
-            GlyphStyle::Nintendo => [255, 255, 255],
+            GlyphStyle::Nintendo | GlyphStyle::RgDs => [255, 255, 255],
             GlyphStyle::Xbox | GlyphStyle::Auto => [
                 [110, 200, 90],
                 [235, 90, 80],
@@ -267,6 +272,9 @@ pub enum GlyphStyle {
     Xbox,
     PlayStation,
     Nintendo,
+    /// The Anbernic RG DS's own buttons (detected, not offered in the options):
+    /// A confirms and B cancels, X on top opens the inventory.
+    RgDs,
 }
 impl GlyphStyle {
     pub fn name(self) -> &'static str {
@@ -275,6 +283,7 @@ impl GlyphStyle {
             GlyphStyle::Xbox => "xbox",
             GlyphStyle::PlayStation => "playstation",
             GlyphStyle::Nintendo => "nintendo",
+            GlyphStyle::RgDs => "rgds",
         }
     }
     pub fn parse(name: &str) -> Self {
@@ -395,6 +404,8 @@ pub struct PadSettings {
     pub move_deadzone: f32,
     pub look_deadzone: f32,
     pub trigger_threshold: f32,
+    /// Only in worlds played alone (`aim_assist`).
+    pub aim_assist: AimAssist,
     /// The sneak button flips sneaking (Bedrock's default) instead of
     /// holding it, unless vanilla's toggle crouch is on already.
     pub toggle_sneak: bool,
@@ -418,6 +429,7 @@ impl Default for PadSettings {
             move_deadzone: 0.15,
             look_deadzone: 0.12,
             trigger_threshold: 0.4,
+            aim_assist: AimAssist::Off,
             toggle_sneak: true,
             glyphs: GlyphStyle::Auto,
             menu_nav: MenuNav::Focus,
@@ -476,6 +488,7 @@ impl PadSettings {
                     s.trigger_threshold = unit(s.trigger_threshold).clamp(0.1, 0.9)
                 }
                 "toggleSneak" => s.toggle_sneak = flag(s.toggle_sneak),
+                "aimAssist" => s.aim_assist = AimAssist::parse(value),
                 "glyphs" => s.glyphs = GlyphStyle::parse(value),
                 "menuNavigation" => s.menu_nav = MenuNav::parse(value),
                 "keyboard" => s.keyboard = TextKeyboard::parse(value),
@@ -497,7 +510,7 @@ impl PadSettings {
     }
     pub fn serialize(&self) -> String {
         let mut text = format!(
-            "enabled:{}\nvibration:{}\nadaptiveTriggers:{}\nlightbar:{}\nlookSensitivity:{}\ninvertX:{}\ninvertY:{}\nmoveDeadzone:{}\nlookDeadzone:{}\ntriggerThreshold:{}\ntoggleSneak:{}\nglyphs:{}\nmenuNavigation:{}\nkeyboard:{}\n",
+            "enabled:{}\nvibration:{}\nadaptiveTriggers:{}\nlightbar:{}\nlookSensitivity:{}\ninvertX:{}\ninvertY:{}\nmoveDeadzone:{}\nlookDeadzone:{}\ntriggerThreshold:{}\naimAssist:{}\ntoggleSneak:{}\nglyphs:{}\nmenuNavigation:{}\nkeyboard:{}\n",
             bool_text(self.enabled),
             bool_text(self.vibration),
             bool_text(self.adaptive_triggers),
@@ -508,6 +521,7 @@ impl PadSettings {
             self.move_deadzone,
             self.look_deadzone,
             self.trigger_threshold,
+            self.aim_assist.name(),
             bool_text(self.toggle_sneak),
             self.glyphs.name(),
             self.menu_nav.name(),
@@ -1220,6 +1234,7 @@ mod tests {
         s.bind("key.sneak", Some(Button::RightStick));
         s.invert_y = true;
         s.look_sensitivity = 0.75;
+        s.aim_assist = AimAssist::Light;
         s.glyphs = GlyphStyle::PlayStation;
         let text = s.serialize();
         assert!(text.contains("bind_key.jump:east\n"));

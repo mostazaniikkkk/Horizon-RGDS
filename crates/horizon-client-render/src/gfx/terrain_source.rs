@@ -10,6 +10,15 @@ pub(super) fn terrain_shader(gl: bool) -> Cow<'static, str> {
     }
 }
 
+/// The terrain source with the RG DS's own entry points after it.
+pub(super) fn g52_shader() -> String {
+    concat!(
+        include_str!("../terrain.wgsl"),
+        include_str!("../terrain_g52.wgsl")
+    )
+    .to_owned()
+}
+
 /// GLES 3.0 cannot declare arrays of arrays. Two adjacent vec4 entries
 /// retain the original uniform byte layout and every colored-light value.
 pub(super) fn gles_uniforms(source: &str) -> String {

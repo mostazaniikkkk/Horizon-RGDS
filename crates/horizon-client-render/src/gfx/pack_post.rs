@@ -1006,7 +1006,7 @@ fn helper(
             targets,
         }),
         multiview_mask: None,
-        cache: None,
+        cache: crate::pipeline_cache::of(device).as_ref(),
     });
     (pipeline, layout)
 }
@@ -1797,7 +1797,7 @@ fn build_pass(
                 targets: &targets,
             }),
             multiview_mask: None,
-            cache: None,
+            cache: crate::pipeline_cache::of(device).as_ref(),
         });
         (layout, pipeline)
     });
@@ -1952,7 +1952,7 @@ fn build_compute(
             module: &module,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: None,
+            cache: crate::pipeline_cache::of(device).as_ref(),
         });
         (layout, pipeline)
     });

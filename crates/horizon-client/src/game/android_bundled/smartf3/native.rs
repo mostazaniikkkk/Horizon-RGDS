@@ -149,7 +149,7 @@ impl Game<'_> {
         self.draw_dialog(&mut batch);
         self.draw_pack_prompt(&mut batch);
         self.draw_link_prompt(&mut batch);
-        self.smartf3_draw(&mut batch, size);
+        self.dual_debug(&mut batch, |game, b| game.smartf3_draw(b, size));
         self.frame_graph
             .draw(self.settings.horizon.overlay, &mut batch, &self.gui.atlas);
         self.draw_pad_cursor(&mut batch);

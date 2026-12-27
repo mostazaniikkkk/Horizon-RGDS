@@ -1170,7 +1170,7 @@ fn species_rotations(m: &Mob, alpha: f32) -> glam::Mat4 {
     }
 }
 /// Creeper.getSwelling: the fuse's progress, past 1 in its last two ticks.
-fn creeper_swelling(m: &Mob, alpha: f32) -> f32 {
+pub fn creeper_swelling(m: &Mob, alpha: f32) -> f32 {
     (m.previous_swell as f32 + alpha * (m.swell - m.previous_swell) as f32) / 28.0
 }
 /// LivingEntityRenderer.getOverlayCoords for the body: the hurt red, or a

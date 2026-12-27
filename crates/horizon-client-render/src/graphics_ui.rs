@@ -26,6 +26,8 @@ pub enum H {
     LodDistance,
     FarDetail,
     CaveCulling,
+    PlantDistance,
+    MobDetail,
     EntityCulling,
     ChunkUpdates,
     UploadBudget,
@@ -191,6 +193,16 @@ pub fn rows(level: Level) -> Vec<Row> {
                 H::CaveCulling,
                 Saves,
                 "Skips terrain hidden behind closed sections. Off costs a lot.",
+            ),
+            h(
+                H::PlantDistance,
+                Saves,
+                "How far grass and flowers are drawn. The ground and trees stay.",
+            ),
+            h(
+                H::MobDetail,
+                Saves,
+                "Mobs past this distance animate at fewer frames. They still move smoothly.",
             ),
             h(
                 H::EntityCulling,
@@ -393,6 +405,12 @@ const LOD_STEPS: [u32; 19] = [
 fn extra_rows(level: Level, settings: &Settings) -> Vec<Row> {
     let mut rows = rows(level);
     rows.retain(|row| !matches!(row, Row::Setting(s) if matches!(s.item, Item::Vanilla(_))));
+    if crate::dual_screen::console() {
+        rows.retain(|row| {
+            !matches!(row, Row::Setting(s)
+                if matches!(s.item, Item::Horizon(H::ResolutionScale | H::Upscaling)))
+        });
+    }
     if !settings.horizon.taa {
         rows.retain(|row| !matches!(row, Row::Setting(s) if s.item == Item::Horizon(H::Upscaling)));
     }
@@ -516,6 +534,14 @@ impl H {
             },
             H::FarDetail => labelled("Far Detail", g.far_detail.label()),
             H::CaveCulling => labelled("Cave Culling", on_off(g.cave_culling)),
+            H::PlantDistance => match g.plant_distance {
+                0 => labelled("Plant Distance", "Unlimited"),
+                n => labelled("Plant Distance", lang::tr("%s chunks", &[&n])),
+            },
+            H::MobDetail => match g.mob_detail_distance {
+                0 => labelled("Full Mob Animation", "Unlimited"),
+                n => labelled("Full Mob Animation", lang::tr("%s blocks", &[&n])),
+            },
             H::EntityCulling => labelled("Entity Culling", on_off(g.entity_culling)),
             H::ChunkUpdates => match g.chunk_updates {
                 0 => labelled("Chunk Updates", "Unlimited"),
@@ -649,6 +675,12 @@ impl H {
                 g.far_detail = step(&[FarDetail::Full, FarDetail::Reduced], g.far_detail, back)
             }
             H::CaveCulling => g.cave_culling = !g.cave_culling,
+            H::PlantDistance => {
+                g.plant_distance = step(&[0, 2, 3, 4, 6, 8, 12], g.plant_distance, back)
+            }
+            H::MobDetail => {
+                g.mob_detail_distance = step(&[0, 8, 16, 24, 32, 48], g.mob_detail_distance, back)
+            }
             H::EntityCulling => g.entity_culling = !g.entity_culling,
             H::Sky => g.sky = !g.sky,
             H::Fog => g.fog = !g.fog,

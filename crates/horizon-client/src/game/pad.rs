@@ -45,6 +45,9 @@ pub(super) struct Pads {
     pub(super) touch_aim: Option<[f32; 2]>,
     #[cfg(target_os = "android")]
     pub(super) touch_ui: horizon_client::touch_ui::TouchUi,
+    #[cfg(target_os = "android")]
+    pub(super) panel: super::dual_screen::Panel,
+    pub(super) aim_target: super::aim_assist::AimTarget,
     /// Splitscreen: this player's pad, read by `PadRouter` for every game, instead of the pads.
     pub(super) feed: Option<PadState>,
     /// The real controllers and the DualSense's output.
@@ -292,6 +295,7 @@ impl Game<'_> {
         }
         #[cfg(target_os = "android")]
         {
+            self.dual_frame();
             crate::platform::poll_gamepad_connections();
             if !self.settings.controller.enabled || !self.focused {
                 horizon_client::android_runtime::clear_gamepads();
@@ -303,7 +307,12 @@ impl Game<'_> {
             Some(state) => state,
             None => self.pad.read(),
         };
-        self.ui.options.pad_style = self.settings.controller.glyphs.resolve(self.pad.style);
+        let detected = if horizon_client::dual_screen::nintendo_face() {
+            GlyphStyle::RgDs
+        } else {
+            self.pad.style
+        };
+        self.ui.options.pad_style = self.settings.controller.glyphs.resolve(detected);
         let state = hardware.merge(&self.pad.injected);
         #[cfg(target_os = "android")]
         let state = {
@@ -601,7 +610,11 @@ impl Game<'_> {
 
     /// A bound action: a vanilla mapping acts as its default key or mouse
     /// button, like a rebound keyboard key.
-    fn pad_action(&mut self, action: &str, down: bool) -> Result<()> {
+    pub(super) fn pad_action(&mut self, action: &str, down: bool) -> Result<()> {
+        #[cfg(target_os = "android")]
+        if down && matches!(action, "key.use" | "key.inventory" | "key.swapOffhand") {
+            self.settle_docked();
+        }
         match action {
             gamepad::HOTBAR_PREVIOUS | gamepad::HOTBAR_NEXT => {
                 if down && self.screen == Screen::Playing {
@@ -661,6 +674,8 @@ impl Game<'_> {
 
     /// B and Start: what Escape does where the pad is.
     pub(super) fn pad_back(&mut self) -> Result<()> {
+        #[cfg(target_os = "android")]
+        self.settle_docked();
         // The options open over the title screen too: they come first, as
         // for the keyboard's Escape.
         if self.screen == Screen::Options {
@@ -736,6 +751,7 @@ impl Game<'_> {
         }
         let settings = &self.settings.controller;
         if !settings.enabled || self.pad_in_menu() || self.player.is_none() || !self.pad_focused() {
+            self.pad.aim_target = Default::default();
             return;
         }
         // A long frame (a hitch) must not spin the view.
@@ -745,6 +761,7 @@ impl Game<'_> {
             seconds.min(0.1),
             self.scoping(),
         );
+        let [yaw, pitch] = self.assist_turn([yaw, pitch], seconds.min(0.1));
         if yaw == 0.0 && pitch == 0.0 {
             return;
         }
