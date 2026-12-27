@@ -125,7 +125,7 @@ pub struct Sides {
 const DIAGONALS: [[f32; 2]; 4] = [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]];
 
 /// The diagonal a quad that is upright and at 45 degrees faces, and its plane.
-fn diagonal(quad: &[TerrainVertex; 4]) -> Option<(usize, f32)> {
+pub(super) fn diagonal(quad: &[TerrainVertex; 4]) -> Option<(usize, f32)> {
     let p = quad.map(|v| glam::Vec3::from(v.pos));
     let first = (p[1] - p[0]).cross(p[2] - p[0]);
     let second = (p[2] - p[0]).cross(p[3] - p[0]);
@@ -480,12 +480,28 @@ fn partition_safe_classified(
             let u = (axis + 1) % 3;
             let v = (axis + 2) % 3;
             let rect = [
-                q[0].pos[u].min(q[1].pos[u]).min(q[2].pos[u]).min(q[3].pos[u]),
-                q[0].pos[v].min(q[1].pos[v]).min(q[2].pos[v]).min(q[3].pos[v]),
-                q[0].pos[u].max(q[1].pos[u]).max(q[2].pos[u]).max(q[3].pos[u]),
-                q[0].pos[v].max(q[1].pos[v]).max(q[2].pos[v]).max(q[3].pos[v]),
+                q[0].pos[u]
+                    .min(q[1].pos[u])
+                    .min(q[2].pos[u])
+                    .min(q[3].pos[u]),
+                q[0].pos[v]
+                    .min(q[1].pos[v])
+                    .min(q[2].pos[v])
+                    .min(q[3].pos[v]),
+                q[0].pos[u]
+                    .max(q[1].pos[u])
+                    .max(q[2].pos[u])
+                    .max(q[3].pos[u]),
+                q[0].pos[v]
+                    .max(q[1].pos[v])
+                    .max(q[2].pos[v])
+                    .max(q[3].pos[v]),
             ];
-            scratch.cutouts.entry(key).or_default().push((rect, i as u32));
+            scratch
+                .cutouts
+                .entry(key)
+                .or_default()
+                .push((rect, i as u32));
             seen_axis_cutout = true;
         } else if seen_axis_cutout {
             let p = q[0].pos[axis];
@@ -496,10 +512,22 @@ fn partition_safe_classified(
                 let u = (axis + 1) % 3;
                 let v = (axis + 2) % 3;
                 let rect = [
-                    q[0].pos[u].min(q[1].pos[u]).min(q[2].pos[u]).min(q[3].pos[u]),
-                    q[0].pos[v].min(q[1].pos[v]).min(q[2].pos[v]).min(q[3].pos[v]),
-                    q[0].pos[u].max(q[1].pos[u]).max(q[2].pos[u]).max(q[3].pos[u]),
-                    q[0].pos[v].max(q[1].pos[v]).max(q[2].pos[v]).max(q[3].pos[v]),
+                    q[0].pos[u]
+                        .min(q[1].pos[u])
+                        .min(q[2].pos[u])
+                        .min(q[3].pos[u]),
+                    q[0].pos[v]
+                        .min(q[1].pos[v])
+                        .min(q[2].pos[v])
+                        .min(q[3].pos[v]),
+                    q[0].pos[u]
+                        .max(q[1].pos[u])
+                        .max(q[2].pos[u])
+                        .max(q[3].pos[u]),
+                    q[0].pos[v]
+                        .max(q[1].pos[v])
+                        .max(q[2].pos[v])
+                        .max(q[3].pos[v]),
                 ];
                 let over = |a: &[f32; 4], b: &[f32; 4]| {
                     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
@@ -608,7 +636,10 @@ fn sort_parts_classified(
             }
         }
         // Copy back in-place so `solid` keeps its `MeshPool`-recycled heap capacity.
-        solid.as_chunks_mut::<4>().0.copy_from_slice(&scratch.sorted);
+        solid
+            .as_chunks_mut::<4>()
+            .0
+            .copy_from_slice(&scratch.sorted);
     }
     Sides {
         ends: slot_ends,
@@ -711,7 +742,10 @@ fn sort_legacy_classified(
             }
         }
         // Copy back in-place so `solid` keeps its `MeshPool`-recycled heap capacity.
-        solid.as_chunks_mut::<4>().0.copy_from_slice(&scratch.sorted);
+        solid
+            .as_chunks_mut::<4>()
+            .0
+            .copy_from_slice(&scratch.sorted);
     }
     Sides {
         ends: std::array::from_fn(|i| ends[i / 2]),
@@ -731,7 +765,12 @@ mod tests {
     #[test]
     fn a_covered_cutout_goes_behind() {
         let side = |z: f32, layer| {
-            let p = [[9.0, 13.0, z], [9.0, 12.0, z], [9.0, 12.0, z + 1.0], [9.0, 13.0, z + 1.0]];
+            let p = [
+                [9.0, 13.0, z],
+                [9.0, 12.0, z],
+                [9.0, 12.0, z + 1.0],
+                [9.0, 13.0, z + 1.0],
+            ];
             p.map(|p| TerrainVertex::new(p, [0.0, 0.0], layer, 0xFFFF_FFFF, 0))
         };
         let (grass, stone) = (side(5.25, 3), side(5.0, 1 | OPAQUE_LAYER));
@@ -743,14 +782,26 @@ mod tests {
         let mut scratch = SortScratch::default();
         let mut sorted = |mut solid: Vec<TerrainVertex>| {
             let (opaque, cutout) = classify_quads(&solid, &mut scratch.buckets);
-            assert!(partition_safe_classified(&solid, &mut scratch, opaque, cutout));
+            assert!(partition_safe_classified(
+                &solid,
+                &mut scratch,
+                opaque,
+                cutout
+            ));
             put_behind(&mut solid, &scratch);
             solid
         };
         let solid = sorted([grass, stone].concat());
         let at = |layer: u16| solid.iter().find(|v| v.layer == layer).unwrap().pos[0];
         assert_eq!(at(1 | OPAQUE_LAYER), 9.0);
-        assert_eq!(at(3), if facing(&grass) { 9.0 - BEHIND } else { 9.0 + BEHIND });
+        assert_eq!(
+            at(3),
+            if facing(&grass) {
+                9.0 - BEHIND
+            } else {
+                9.0 + BEHIND
+            }
+        );
         // The next mesh has nothing covered, and may be shorter.
         assert_eq!(sorted(stone.to_vec())[0].pos[0], 9.0);
         assert!(sorted(Vec::new()).is_empty());
@@ -769,7 +820,15 @@ mod tests {
             p.map(|p| TerrainVertex::new(p, [0.0, 0.0], layer, 0xFFFF_FFFF, 0))
         };
         let level = 8.999;
-        let lava = quad([[2.0, level, 2.0], [2.0, level, 3.0], [3.0, level, 3.0], [3.0, 8.5, 2.0]], 3);
+        let lava = quad(
+            [
+                [2.0, level, 2.0],
+                [2.0, level, 3.0],
+                [3.0, level, 3.0],
+                [3.0, 8.5, 2.0],
+            ],
+            3,
+        );
         let top = |y: f32| {
             let p = [[2.0, y, 2.0], [2.0, y, 3.0], [3.0, y, 3.0], [3.0, y, 2.0]];
             quad(p, 1 | OPAQUE_LAYER)
@@ -777,8 +836,15 @@ mod tests {
         assert!(partition_safe(&[lava, top(8.0)].concat()));
         assert!(!partition_safe(&[lava, top(level)].concat()));
         assert!(partition_safe(&[top(level), lava].concat()));
-        let slope = [[3.0, 8.5, 2.0], [2.0, level, 2.0], [3.0, level, 3.0], [3.0, level, 3.0]];
-        assert!(!partition_safe(&[lava, quad(slope, 1 | OPAQUE_LAYER)].concat()));
+        let slope = [
+            [3.0, 8.5, 2.0],
+            [2.0, level, 2.0],
+            [3.0, level, 3.0],
+            [3.0, level, 3.0],
+        ];
+        assert!(!partition_safe(
+            &[lava, quad(slope, 1 | OPAQUE_LAYER)].concat()
+        ));
     }
 
     /// Plants seen from all around: every quad with its front to the eye is drawn, and
@@ -802,7 +868,15 @@ mod tests {
             }
         }
         // Something else in the bucket, seen from everywhere.
-        solid.extend([[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [0.0, 0.0, 1.0]].map(vertex));
+        solid.extend(
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [1.0, 1.0, 1.0],
+                [0.0, 0.0, 1.0],
+            ]
+            .map(vertex),
+        );
         for grouped in [true, false] {
             let mut solid = solid.clone();
             let sides = sort_parts(&mut solid, grouped);
@@ -819,10 +893,16 @@ mod tests {
                 for (q, &drawn) in quads.iter().zip(&drawn) {
                     let p = q.map(|v| glam::Vec3::from(v.pos));
                     let n = (p[1] - p[0]).cross(p[2] - p[0]);
-                    assert!(drawn || n.dot(glam::Vec3::from(eye) - p[0]) <= 0.0, "{eye:?}");
+                    assert!(
+                        drawn || n.dot(glam::Vec3::from(eye) - p[0]) <= 0.0,
+                        "{eye:?}"
+                    );
                 }
                 let n = drawn.iter().filter(|&&d| d).count();
-                assert!(drawn.contains(&true) && (reach < 60.0 || n <= 1601 * 3 / 4 + 1), "{n}");
+                assert!(
+                    drawn.contains(&true) && (reach < 60.0 || n <= 1601 * 3 / 4 + 1),
+                    "{n}"
+                );
             }
         }
     }
@@ -845,7 +925,9 @@ mod tests {
         let mut cutout_then_opaque = [face(2), face(OPAQUE_LAYER | 1)].concat();
         // The opaque one still wins, by depth (`a_covered_cutout_goes_behind`).
         assert!(partition_safe(&cutout_then_opaque));
-        assert!(!partition_safe(&[face(3), face(2), face(OPAQUE_LAYER | 1)].concat()));
+        assert!(!partition_safe(
+            &[face(3), face(2), face(OPAQUE_LAYER | 1)].concat()
+        ));
         let sides = sort_legacy(&mut cutout_then_opaque);
         assert!(!sides.can_partition());
         assert_eq!(cutout_then_opaque[0].layer, 2);
@@ -1058,7 +1140,9 @@ mod tests {
         let sides = sort(&mut solid);
         let both = |eye: [f32; 3], low: f32| {
             let mut out = Vec::new();
-            sides.visible_part_from(eye, low, Part::All, true, |first, count| out.push((first, count)));
+            sides.visible_part_from(eye, low, Part::All, true, |first, count| {
+                out.push((first, count))
+            });
             out
         };
         // Above the block: +X, +Z and +Y; with the mirror's eye below it, -Y too.
@@ -1144,7 +1228,9 @@ mod tests {
             // Two passes: from above a corner, each part is one or two runs.
             if grouped {
                 let mut count = 0;
-                sides.visible_part_from([20.0, 30.0, -10.0], 30.0, Part::Opaque, true, |_, _| count += 1);
+                sides.visible_part_from([20.0, 30.0, -10.0], 30.0, Part::Opaque, true, |_, _| {
+                    count += 1
+                });
                 assert_eq!(count, 2);
             }
         }

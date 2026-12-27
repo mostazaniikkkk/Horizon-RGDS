@@ -141,6 +141,17 @@ fn sample_rgss(uv: vec2<f32>, layer: u32, pixel: vec2<f32>, du: vec2<f32>, dv: v
 fn tile_uv(uv: vec2<f32>) -> vec2<f32> {
     return uv - max(ceil(uv) - 1.0, vec2(0.0));
 }
+// The sprite of a vertex's layer at `v`: under its top block, a joined stalk
+// (mesher/merge.rs) may have the next or the previous one. tile_uv's blocks.
+fn stalk_layer(layer: u32, v: f32) -> u32 {
+    let own = layer & 0x1fffu;
+    let below = select(own + ((layer >> 13u) & 1u), own - 1u, (layer & 0x4000u) != 0u);
+    return select(own, below, v > 1.0);
+}
+// With both flags (BELOW_SHADED) the lower block darkens to 0.6 at its foot.
+fn stalk_shade(layer: u32, v: f32) -> f32 {
+    return select(1.0, 1.0 - 0.4 * clamp(v - 1.0, 0.0, 1.0), (layer & 0x6000u) == 0x6000u);
+}
 fn sprite(tiled: vec2<f32>, layer: u32) -> vec4<f32> {
     // terrain.fsh's two sampling paths: sampleRGSS for RGSS, sampleNearest otherwise.
     // The gradients come from the unwrapped UV, so the mip level holds across block seams.
@@ -415,9 +426,10 @@ fn brightness(c: vec3<f32>) -> f32 {
 // Identical alpha cutout, HDR and fog for sections with fade_code == 0.
 // Selecting this entrypoint is a CPU-side proof, never a quality option.
 @fragment fn fs_cutout_static(in: TerrainOut) -> @location(0) vec4<f32> {
-    let texel = sprite(in.uv, in.layer & 0x7fffu);
+    let texel = sprite(in.uv, stalk_layer(in.layer, in.uv.y));
     if texel.a * in.color.a < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
     var color = texel * in.color;
+    color = vec4(color.rgb * stalk_shade(in.layer, in.uv.y), color.a);
     if !TERRAIN_FULLY_VISIBLE {
         color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
     }
@@ -428,9 +440,10 @@ fn solid_color(in: TerrainOut) -> vec4<f32> {
     let dy = dpdy(in.local);
     if faded(in.fade, in.local, dx, dy) { discard; }
     // Bit 15 of the layer marks opaque leaves (forceOpaque): no alpha cutout.
-    let texel = sprite(in.uv, in.layer & 0x7fffu);
+    let texel = sprite(in.uv, stalk_layer(in.layer, in.uv.y));
     if texel.a * in.color.a < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
     var color = texel * in.color;
+    color = vec4(color.rgb * stalk_shade(in.layer, in.uv.y), color.a);
     // terrain.fsh: the fade-in mixes toward the fog colour.
     color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
     return solid_finish(in, texel, color);
@@ -453,7 +466,7 @@ fn solid_finish(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>) -> vec4<f32>
     if in.emission > 0u && globals.filtering.w > 0.0 {
         let whole = in.emission > 4u;
         let tier = select(in.emission, in.emission - 4u, whole);
-        let l = in.layer & 0x7fffu;
+        let l = stalk_layer(in.layer, in.uv.y);
         let t = textureLoad(emission_thresholds, vec2(i32(l % SPRITE_SPLIT), i32(l / SPRITE_SPLIT)), 0);
         if brightness(texel.rgb) >= select(t.r, t.g, whole) {
             emissive = 0.7 * f32(4u - min(tier, 4u)) / 4.0;

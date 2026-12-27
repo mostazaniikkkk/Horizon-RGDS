@@ -111,6 +111,8 @@ const COMPACT_MIN_FREE: u64 = 128 << 20;
 pub struct Arena {
     pages: Vec<Option<Page>>,
     spare: Vec<(wgpu::Buffer, u64, bool)>,
+    /// A page's buffer being created ahead of its need (`Arena::keep_ahead`).
+    coming: Option<std::thread::JoinHandle<Option<wgpu::Buffer>>>,
     stride: u64,
     page_limit: u64,
     initial_capacity: u64,
@@ -162,7 +164,8 @@ impl Arena {
         }
         let page_limit = (bytes / stride) / GRAIN * GRAIN;
         let growth_limit = if cfg!(all(target_os = "android", target_pointer_width = "64")) {
-            ((32 * 1024 * 1024 / stride) / GRAIN * GRAIN)
+            // A page of 32 MiB took a frame 26 ms to create on the RG DS.
+            ((8 * 1024 * 1024 / stride) / GRAIN * GRAIN)
                 .max(GRAIN)
                 .min(page_limit)
         } else if cfg!(target_os = "android") {
@@ -176,6 +179,7 @@ impl Arena {
         Self {
             pages: Vec::new(),
             spare: Vec::new(),
+            coming: None,
             stride,
             page_limit,
             initial_capacity: capacity,
@@ -205,6 +209,10 @@ impl Arena {
         }
     }
     fn create(&mut self, device: &wgpu::Device, capacity: u64) -> Option<(wgpu::Buffer, bool)> {
+        // Under way already: sooner done than another one.
+        if capacity == self.growth_limit {
+            self.collect(true);
+        }
         #[cfg(test)]
         let allow_local = !self.video_memory_full;
         #[cfg(not(test))]
@@ -248,6 +256,38 @@ impl Arena {
             }
             Some((buffer, true))
         })
+    }
+    /// Has a thread create the next page's buffer while the arena still has room, so that no
+    /// frame waits for the driver to find the memory. Call it once a frame.
+    pub fn keep_ahead(&mut self, device: &wgpu::Device) {
+        self.collect(false);
+        let capacity = self.growth_limit;
+        let free = self.pages.iter().flatten().map(Page::free_vertices);
+        if self.coming.is_some()
+            || self.pages.is_empty()
+            || self
+                .spare
+                .iter()
+                .any(|(_, c, host)| !host && *c == capacity)
+            || free.sum::<u64>() > capacity / 2
+        {
+            return;
+        }
+        let device = device.clone();
+        let usage = self.usage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
+        let size = capacity * self.stride;
+        self.coming = std::thread::Builder::new()
+            .name("Terrain memory".into())
+            .spawn(move || try_create(&device, size, usage))
+            .ok();
+    }
+    /// Takes the buffer `keep_ahead` asked for, if it is there or when `wait`ing for it.
+    fn collect(&mut self, wait: bool) {
+        if let Some(coming) = self.coming.take_if(|c| wait || c.is_finished())
+            && let Ok(Some(buffer)) = coming.join()
+        {
+            self.spare.push((buffer, self.growth_limit, false));
+        }
     }
     /// The rounded length a request of `vertices` occupies.
     fn span(vertices: u64) -> u64 {
@@ -306,6 +346,9 @@ impl Arena {
         }
         let capacity = if self.pages.is_empty() {
             self.initial_capacity
+        } else if cfg!(target_os = "android") {
+            // Whole: growing copies the page in the middle of a frame.
+            self.growth_limit
         } else {
             1 << 20
         }
@@ -567,6 +610,30 @@ mod tests {
         range
     }
 
+    #[test]
+    fn the_next_page_is_created_ahead_and_used() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut arena = Arena::new(&device, 4, 4 * GRAIN, false);
+        arena.growth_limit = 4 * GRAIN;
+        arena.keep_ahead(&device);
+        assert!(arena.coming.is_none(), "nothing before the first page");
+        alloc(&mut arena, &device, &queue, GRAIN).unwrap();
+        arena.keep_ahead(&device);
+        assert!(arena.coming.is_none(), "three of four grains are free");
+        alloc(&mut arena, &device, &queue, 2 * GRAIN).unwrap();
+        arena.keep_ahead(&device);
+        assert!(arena.coming.is_some());
+        arena.collect(true);
+        assert_eq!(arena.spare.len(), 1);
+        arena.keep_ahead(&device);
+        assert!(arena.coming.is_none(), "one is enough");
+        arena.growth_limit = 4 * GRAIN;
+        // Of the page's own size: the spare one is taken.
+        assert!(arena.create(&device, 4 * GRAIN).is_some());
+        assert!(arena.spare.is_empty());
+    }
     #[test]
     fn mobile_sized_pages_keep_ranges_and_allow_a_large_single_mesh() {
         let Some((device, queue)) = device() else {

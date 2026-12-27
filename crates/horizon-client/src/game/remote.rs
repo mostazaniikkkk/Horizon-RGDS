@@ -623,6 +623,9 @@ pub(super) struct Remote {
     clock_game_time: i64,
     /// `ClientChunkCache.Storage`'s view centre (ClientboundSetChunkCacheCenterPacket).
     chunk_center: (i32, i32),
+    /// Columns the server unloaded that a phone's frames still have to let go of
+    /// (`forget_some_columns`).
+    pub(super) leaving: horizon_client::fast_hash::FxHashSet<(i32, i32)>,
     /// Received events a frame left for the next one, in order, and when
     /// the oldest of them first waited (`poll_remote`).
     backlog: VecDeque<Received>,
@@ -1045,6 +1048,7 @@ impl Game<'_> {
             clock_partial: 0.0,
             clock_game_time: 0,
             chunk_center: (0, 0),
+            leaving: Default::default(),
             backlog: VecDeque::new(),
             backlog_since: None,
             server_links: Vec::new(),
@@ -1703,9 +1707,15 @@ impl Game<'_> {
             return Ok(());
         };
         let mut events = std::mem::take(&mut r.backlog);
+        if !r.leaving.is_empty() {
+            horizon_client::spans::time("forget_chunks", || self.forget_some_columns());
+        }
+        let Some(r) = self.remote.as_mut() else {
+            return Ok(());
+        };
         // Chunk packets start decoding now; the frame that reaches one in
         // order inserts its column.
-        for event in r.session.poll() {
+        for event in horizon_client::spans::time("poll_session", || r.session.poll()) {
             events.push_back(match event {
                 Event::Packet(p) if matches!(*p, C::LevelChunkWithLight(_)) => {
                     match r.decoder.submit(r.chunk_format.clone(), p) {
@@ -1733,7 +1743,41 @@ impl Game<'_> {
             CHUNK_PACKETS_PER_FRAME
         };
         let mut chunks = Duration::ZERO;
+        // Everything else has its share of a phone's frame too: what a new chunk brings
+        // (light, entities) came all at once and held one for 35 ms.
+        let polled = Instant::now();
+        let share =
+            cfg!(target_os = "android").then(|| Duration::from_millis(if overdue { 8 } else { 4 }));
         while let Some(item) = events.pop_front() {
+            if share.is_some_and(|share| polled.elapsed() >= share) {
+                events.push_front(item);
+                break;
+            }
+            // A step into the next chunk leaves a whole row of columns behind: one pass.
+            if let Received::Event(Event::Packet(p)) = &item
+                && matches!(**p, C::ForgetLevelChunk(_))
+            {
+                let mut gone = horizon_client::fast_hash::FxHashSet::default();
+                let mut next = Some(item);
+                while let Some(item) = next {
+                    match item {
+                        Received::Event(Event::Packet(p))
+                            if matches!(*p, C::ForgetLevelChunk(_)) =>
+                        {
+                            if let C::ForgetLevelChunk(p) = *p {
+                                gone.insert((p.pos[0], p.pos[1]));
+                            }
+                        }
+                        other => {
+                            events.push_front(other);
+                            break;
+                        }
+                    }
+                    next = events.pop_front();
+                }
+                self.leave_columns(gone);
+                continue;
+            }
             let chunk = matches!(item, Received::Chunk(_));
             if chunk && bounded && chunks >= chunk_budget {
                 events.push_front(item);
@@ -1760,7 +1804,9 @@ impl Game<'_> {
                         }
                     };
                     if let C::LevelChunkWithLight(p) = *packet {
-                        self.remote_chunk(&p, Some((&format, column)));
+                        horizon_client::spans::time("insert_chunk", || {
+                            self.remote_chunk(&p, Some((&format, column)));
+                        });
                     }
                     chunks += started.map_or(Duration::ZERO, |t| t.elapsed());
                     continue;
@@ -1896,7 +1942,9 @@ impl Game<'_> {
                     self.offer_reconnect(retry);
                     return Ok(());
                 }
-                Event::Packet(packet) => self.handle_packet(*packet)?,
+                Event::Packet(packet) => {
+                    horizon_client::spans::time("packet", || self.handle_packet(*packet))?;
+                }
             }
             chunks += started.map_or(Duration::ZERO, |t| t.elapsed());
             if self.remote.is_none() {
@@ -2097,6 +2145,7 @@ impl Game<'_> {
                 r.level_player_textures.clear();
                 // A new ClientLevel: a new chunk storage, centred on 0, 0.
                 r.chunk_center = (0, 0);
+                r.leaving.clear();
             }
             self.clear_lod();
             self.clear_pending_uploads();
@@ -2137,11 +2186,57 @@ impl Game<'_> {
             .copied()
             .filter(|&(x, z)| !self.remote_chunk_in_range(x, z))
             .collect();
-        if gone.is_empty() {
+        if !gone.is_empty() {
+            self.leave_columns(gone);
+        }
+    }
+    /// The columns the server unloaded, or that no longer fit. A step into the next chunk
+    /// leaves a row of them, which held an RG DS's frame for 25 to 40 ms: there the next
+    /// frames let go of a few each. A teleport's go at once, for their memory.
+    fn leave_columns(&mut self, gone: horizon_client::fast_hash::FxHashSet<(i32, i32)>) {
+        const ROWS: usize = 96;
+        if cfg!(target_os = "android")
+            && let Some(r) = self.remote.as_mut()
+        {
+            r.leaving.extend(gone);
+            if r.leaving.len() <= ROWS {
+                return;
+            }
+            let all = std::mem::take(&mut r.leaving);
+            self.forget_columns(&all);
             return;
         }
+        self.forget_columns(&gone);
+    }
+    /// One frame's share of the columns left behind.
+    fn forget_some_columns(&mut self) {
+        const SHARE: Duration = Duration::from_micros(1500);
+        let started = Instant::now();
+        let mut gone = horizon_client::fast_hash::FxHashSet::default();
+        let mut freed = Vec::new();
+        while gone.is_empty() || started.elapsed() < SHARE {
+            let Some(r) = self.remote.as_mut() else {
+                break;
+            };
+            let Some(&at) = r.leaving.iter().next() else {
+                break;
+            };
+            r.leaving.remove(&at);
+            gone.insert(at);
+            freed.extend(self.streaming.forget(&mut self.world, at.0, at.1));
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.remove_columns([at]);
+            }
+        }
+        // As many: always on the other thread.
+        horizon_client::chunk::free_columns(freed, usize::MAX);
+        self.world
+            .block_entities
+            .retain(|k, _| !gone.contains(&(k.0 >> 4, k.2 >> 4)));
+    }
+    fn forget_columns(&mut self, gone: &horizon_client::fast_hash::FxHashSet<(i32, i32)>) {
         let mut freed = Vec::with_capacity(gone.len());
-        for &(x, z) in &gone {
+        for &(x, z) in gone {
             freed.extend(self.streaming.forget(&mut self.world, x, z));
         }
         if let Some(renderer) = self.renderer.as_mut() {
@@ -3023,14 +3118,7 @@ impl Game<'_> {
             C::LightUpdate(p) => self.remote_light_update(&p),
             C::ChunksBiomes(p) => self.remote_chunks_biomes(&p),
             C::ForgetLevelChunk(p) => {
-                let [x, z] = p.pos;
-                self.streaming.forget(&mut self.world, x, z);
-                self.world
-                    .block_entities
-                    .retain(|k, _| (k.0 >> 4, k.2 >> 4) != (x, z));
-                if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.remove_columns([(x, z)]);
-                }
+                self.leave_columns(std::iter::once((p.pos[0], p.pos[1])).collect());
             }
             C::ChunkBatchFinished(_) => {
                 // ChunkBatchSizeCalculator's ceiling; meshing runs on workers.
@@ -5899,7 +5987,9 @@ impl Game<'_> {
             }
             let mob_team = match listed {
                 Some(t) => board.players_team(&t.name),
-                None => teams.get_or_insert_with(|| self.mob_teams()).of(Who::Mob(m.id)),
+                None => teams
+                    .get_or_insert_with(|| self.mob_teams())
+                    .of(Who::Mob(m.id)),
             };
             if !horizon_client::scoreboard::pushable_by(mob_team, player_team, true) {
                 continue;

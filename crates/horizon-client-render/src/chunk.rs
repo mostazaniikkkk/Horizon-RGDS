@@ -230,13 +230,18 @@ pub fn block_strategy() -> Strategy {
 /// thousand columns at once, and freeing their sections took the frame
 /// 15-20 ms. A few are freed here.
 pub fn free_columns<T: Send + 'static>(columns: T, count: usize) {
-    if count < 64 {
+    // On the RG DS a row of 17 is already a frame's worth.
+    let few = if cfg!(target_os = "android") { 4 } else { 64 };
+    if count < few {
         return;
     }
     // Should the thread not start, the closure drops `columns` here.
     let _ = std::thread::Builder::new()
         .name("Chunk freeing".into())
-        .spawn(move || drop(columns));
+        .spawn(move || {
+            horizon_threads::behind_server();
+            drop(columns);
+        });
 }
 
 /// Sizes the block states' global palette for a registry of `states`.

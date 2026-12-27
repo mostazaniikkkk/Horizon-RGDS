@@ -43,9 +43,9 @@ fn g52_finish(texel: vec3<f32>, in: G52Out) -> vec4<f32> {
     return g52_finish(sprite(in.uv_fog.xy, in.layer & 0x7fffu).rgb, in);
 }
 @fragment fn fs_g52_cutout(in: G52Out) -> @location(0) vec4<f32> {
-    let texel = sprite(in.uv_fog.xy, in.layer & 0x7fffu);
+    let texel = sprite(in.uv_fog.xy, stalk_layer(in.layer, in.uv_fog.y));
     if texel.a < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
-    return g52_finish(texel.rgb, in);
+    return g52_finish(texel.rgb * stalk_shade(in.layer, in.uv_fog.y), in);
 }
 @fragment fn fs_g52_translucent(in: G52Out) -> @location(0) vec4<f32> {
     let texel = sprite(in.uv_fog.xy, in.layer & 0x7fffu);

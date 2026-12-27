@@ -215,8 +215,68 @@ impl Input<'_> {
 pub(crate) struct Mesh {
     key: Option<MeshKey>,
     pub vertices: Vec<crate::mesher::Vertex>,
+    /// Where the vertices of a joined mesh lie: only what is in view is drawn.
+    tiles: Vec<Tile>,
+    offset: [f32; 3],
+    /// There is no mesh for where the camera is until the worker's is done.
+    missing: bool,
     /// The mesh a worker is building (`prepare_ahead`).
-    building: Option<std::thread::JoinHandle<(MeshKey, Vec<crate::mesher::Vertex>)>>,
+    building: Option<std::thread::JoinHandle<(MeshKey, Tiled)>>,
+}
+
+/// A run of quads near each other, and the box around them.
+#[derive(Clone, Debug)]
+struct Tile {
+    quads: std::ops::Range<u32>,
+    min: glam::Vec3,
+    max: glam::Vec3,
+}
+type Tiled = (Vec<crate::mesher::Vertex>, Vec<Tile>);
+/// The side of a tile, in blocks.
+const TILE: f32 = 256.0;
+
+/// The quads of `vertices` tile by tile. The clouds reach 2048 blocks to every side, and each
+/// corner behind the camera costs the RG DS as much as one in view: 3 ms of a frame that
+/// looks at the ground.
+fn tiled(vertices: &[crate::mesher::Vertex]) -> Tiled {
+    let quads = vertices.as_chunks::<4>().0;
+    let tile = |q: &[crate::mesher::Vertex; 4]| {
+        let middle = |a: usize| (q[0].pos[a] + q[2].pos[a]) * 0.5;
+        (
+            (middle(2) / TILE).floor() as i32,
+            (middle(0) / TILE).floor() as i32,
+        )
+    };
+    let mut order: Vec<_> = quads.iter().map(|q| (tile(q), q)).collect();
+    order.sort_by_key(|(at, _)| *at);
+    let mut out = Vec::with_capacity(vertices.len());
+    let mut tiles: Vec<Tile> = Vec::new();
+    for run in order.chunk_by(|a, b| a.0 == b.0) {
+        let from = (out.len() / 4) as u32;
+        let (mut min, mut max) = (glam::Vec3::INFINITY, glam::Vec3::NEG_INFINITY);
+        for (_, q) in run {
+            for v in *q {
+                min = min.min(v.pos.into());
+                max = max.max(v.pos.into());
+            }
+            out.extend_from_slice(*q);
+        }
+        tiles.push(Tile {
+            quads: from..from + run.len() as u32,
+            min,
+            max,
+        });
+    }
+    (out, tiles)
+}
+/// Whether part of the box may be in view: not when all of it is past one side of the view.
+fn in_view(view_proj: &glam::Mat4, min: glam::Vec3, max: glam::Vec3) -> bool {
+    let corners: [glam::Vec4; 8] = std::array::from_fn(|i| {
+        let at = |bit: usize, a: usize| if i >> bit & 1 == 0 { min[a] } else { max[a] };
+        *view_proj * glam::vec4(at(0, 0), at(1, 1), at(2, 2), 1.0)
+    });
+    let past = |side: fn(&glam::Vec4) -> bool| corners.iter().all(side);
+    !(past(|c| c.x < -c.w) || past(|c| c.x > c.w) || past(|c| c.y < -c.w) || past(|c| c.y > c.w))
 }
 
 /// How many cells the camera may move from the centre of a mesh built ahead, and after how
@@ -293,7 +353,11 @@ fn merged_mesh(
     for direction in 2..6u8 {
         let along_x = direction < 4;
         let shown = |along: i32, across: i32| {
-            let (x, z) = if along_x { (along, across) } else { (across, along) };
+            let (x, z) = if along_x {
+                (along, across)
+            } else {
+                (across, along)
+            };
             at(x, z) && mask(x, z) & (1 << direction) != 0
         };
         for across in -radius..=radius {
@@ -345,15 +409,20 @@ impl Mesh {
         }
         let mut rebuilt = false;
         if self.building.as_ref().is_some_and(|b| b.is_finished())
-            && let Some(Ok((key, vertices))) = self.building.take().map(|b| b.join())
+            && let Some(Ok((key, (vertices, tiles)))) = self.building.take().map(|b| b.join())
         {
             self.key = Some(key);
             self.vertices = vertices;
+            self.tiles = tiles;
             rebuilt = true;
         }
         // The camera's cell from the mesh's centre, on a texture that repeats.
         let moved = |key: &MeshKey| {
-            [(wanted.cell_x - key.cell_x, *w), (wanted.cell_z - key.cell_z, *h)].map(|(d, size)| {
+            [
+                (wanted.cell_x - key.cell_x, *w),
+                (wanted.cell_z - key.cell_z, *h),
+            ]
+            .map(|(d, size)| {
                 let size = i64::from(size);
                 (d + size / 2).rem_euclid(size) - size / 2
             })
@@ -364,31 +433,62 @@ impl Mesh {
                 && (key.radius, key.fast) == (wanted.radius, wanted.fast)
                 && far(moved(key)) <= i64::from(SLACK)
         };
-        if !self.key.as_ref().is_some_and(usable) {
-            // The first one, a new setting or a teleport.
-            self.building = None;
-            self.vertices = merged_mesh(input.texture, &wanted, input.uv, SLACK);
+        if self.key.is_none() && !self.missing {
+            // The first one, as the world opens.
+            (self.vertices, self.tiles) =
+                tiled(&merged_mesh(input.texture, &wanted, input.uv, SLACK));
             self.key = Some(wanted.clone());
             rebuilt = true;
+        } else if !self.key.as_ref().is_some_and(usable) {
+            // A new setting or a teleport: no clouds for the few frames theirs take.
+            rebuilt |= !self.vertices.is_empty();
+            self.vertices.clear();
+            self.tiles.clear();
+            self.key = None;
+            self.missing = true;
+            if self.building.is_none() {
+                self.build(input, wanted);
+            }
+            return (rebuilt, uniform);
         }
+        self.missing = false;
         let key = self.key.as_ref().expect("built above");
         let d = moved(key);
         if self.building.is_none()
             && (far(d) >= AHEAD || (key.top, key.bottom) != (wanted.top, wanted.bottom))
         {
-            let (texture, uv, next) = (input.texture.clone(), input.uv, wanted.clone());
-            self.building = std::thread::Builder::new()
-                .name("Clouds".into())
-                .spawn(move || {
-                    horizon_threads::behind_server();
-                    let vertices = merged_mesh(&texture, &next, uv, SLACK);
-                    (next, vertices)
-                })
-                .ok();
+            self.build(input, wanted.clone());
         }
         uniform.offset[0] -= d[0] as f32 * 12.0;
         uniform.offset[2] -= d[1] as f32 * 12.0;
+        self.offset = [uniform.offset[0], uniform.offset[1], uniform.offset[2]];
         (rebuilt, uniform)
+    }
+    /// The runs of quads to draw of a mesh of `prepare_ahead`, for a camera-relative view.
+    pub fn visible_quads(&self, view_proj: &glam::Mat4) -> Vec<std::ops::Range<u32>> {
+        let offset = glam::Vec3::from(self.offset);
+        let mut runs: Vec<std::ops::Range<u32>> = Vec::new();
+        for tile in &self.tiles {
+            if in_view(view_proj, tile.min + offset, tile.max + offset) {
+                match runs.last_mut() {
+                    Some(last) if last.end == tile.quads.start => last.end = tile.quads.end,
+                    _ => runs.push(tile.quads.clone()),
+                }
+            }
+        }
+        runs
+    }
+    /// Starts a worker on the mesh around `next`.
+    fn build(&mut self, input: &Input<'_>, next: MeshKey) {
+        let (texture, uv) = (input.texture.clone(), input.uv);
+        self.building = std::thread::Builder::new()
+            .name("Clouds".into())
+            .spawn(move || {
+                horizon_threads::behind_server();
+                let mesh = tiled(&merged_mesh(&texture, &next, uv, SLACK));
+                (next, mesh)
+            })
+            .ok();
     }
     /// `merged`: neighbouring faces of one plane as one quad, a third of the geometry. The same
     /// surface, but in no order and too large for a fog worked out at its corners, so only for
@@ -712,7 +812,9 @@ mod tests {
         let texture = (
             64,
             64,
-            (0..4096u32).map(|i| i.wrapping_mul(2654435761) >> 30 != 0).collect(),
+            (0..4096u32)
+                .map(|i| i.wrapping_mul(2654435761) >> 30 != 0)
+                .collect(),
         );
         let input = |x: f64| Input {
             texture: &texture,
@@ -734,7 +836,8 @@ mod tests {
                     (*all.iter().min().unwrap(), *all.iter().max().unwrap())
                 };
                 let (x, y, z) = (span(0), span(1), span(2));
-                let wide = |s: (i32, i32)| (0..((s.1 - s.0) / 12).max(1)).map(move |i| s.0 + i * 12);
+                let wide =
+                    |s: (i32, i32)| (0..((s.1 - s.0) / 12).max(1)).map(move |i| s.0 + i * 12);
                 // Its winding, which tells the two sides apart.
                 let side = {
                     let p = [0, 1, 2].map(|v| glam::Vec3::from(q[v].pos));
@@ -760,6 +863,55 @@ mod tests {
             assert!(!rebuilt, "{x}");
             let (own, ahead) = (units(&own, &own_uniform), units(&ahead, &uniform));
             assert!(!own.is_empty() && own.is_subset(&ahead), "{x}");
+        }
+    }
+
+    /// Every quad with a corner in view is drawn, and little of what is behind the camera.
+    #[test]
+    fn only_clouds_in_view_are_drawn() {
+        let texture = (
+            64,
+            64,
+            (0..64 * 64u32)
+                .map(|i| i.wrapping_mul(2_654_435_761) >> 30 != 0)
+                .collect(),
+        );
+        let input = Input {
+            texture: &texture,
+            uv: [0.0; 2],
+            camera: glam::DVec3::new(3.0, 70.0, 5.0),
+            time: 0,
+            partial_tick: 0.0,
+            range: 128,
+            fast: false,
+            color: [1.0; 4],
+        };
+        let mut mesh = Mesh::default();
+        let (_, uniform) = mesh.prepare_ahead(&input);
+        let quads = mesh.vertices.as_chunks::<4>().0;
+        assert_eq!(
+            mesh.tiles.iter().map(|t| t.quads.len()).sum::<usize>(),
+            quads.len()
+        );
+        let offset = glam::Vec3::new(uniform.offset[0], uniform.offset[1], uniform.offset[2]);
+        let projection = glam::Mat4::perspective_infinite_reverse_rh(1.2, 4.0 / 3.0, 0.05);
+        for (pitch, most) in [(0.0, 0.5), (0.6, 0.6), (-0.4, 0.3), (-1.2, 0.02)] {
+            for yaw in 0..8 {
+                let view = glam::Mat4::from_rotation_x(-pitch)
+                    * glam::Mat4::from_rotation_y(yaw as f32 * 0.8);
+                let view_proj = projection * view;
+                let runs = mesh.visible_quads(&view_proj);
+                let drawn = |i: usize| runs.iter().any(|r| r.contains(&(i as u32)));
+                for (i, q) in quads.iter().enumerate() {
+                    let seen = q.iter().any(|v| {
+                        let c = view_proj * (glam::Vec3::from(v.pos) + offset).extend(1.0);
+                        c.w > 0.0 && c.x.abs() <= c.w && c.y.abs() <= c.w
+                    });
+                    assert!(!seen || drawn(i), "{pitch} {yaw} {i}");
+                }
+                let share = runs.iter().map(|r| r.len()).sum::<usize>() as f32 / quads.len() as f32;
+                assert!(share <= most, "{pitch} {yaw}: {share}");
+            }
         }
     }
 }

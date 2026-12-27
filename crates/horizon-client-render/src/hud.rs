@@ -1897,6 +1897,9 @@ pub struct HudRenderer {
     depth_pipeline: wgpu::RenderPipeline,
     vignette_pipeline: wgpu::RenderPipeline,
     end_portal_pipeline: wgpu::RenderPipeline,
+    /// The flat pipelines for a pass that has a depth buffer: alpha, invert, additive,
+    /// vignette and end portal (`one_pass`).
+    over_depth: Option<[wgpu::RenderPipeline; 5]>,
     group: wgpu::BindGroup,
     uniform: wgpu::Buffer,
     buffer: wgpu::Buffer,
@@ -2013,7 +2016,7 @@ impl HudRenderer {
         });
         let attributes =
             wgpu::vertex_attr_array![0=>Float32x2,1=>Float32x2,2=>Unorm8x4,3=>Float32,4=>Float32x2];
-        let create = |label, blend, fragment_entry, depth: bool| {
+        let create = |label, blend, fragment_entry, depth: Option<bool>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -2028,10 +2031,15 @@ impl HudRenderer {
                     })],
                 },
                 primitive: Default::default(),
-                depth_stencil: depth.then_some(wgpu::DepthStencilState {
+                // Tested and written, or only there.
+                depth_stencil: depth.map(|used| wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    depth_write_enabled: Some(used),
+                    depth_compare: Some(if used {
+                        wgpu::CompareFunction::LessEqual
+                    } else {
+                        wgpu::CompareFunction::Always
+                    }),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -2050,72 +2058,72 @@ impl HudRenderer {
                 cache: crate::pipeline_cache::of(device).as_ref(),
             })
         };
-        let pipeline = create("HUD", wgpu::BlendState::ALPHA_BLENDING, "fs_main", false);
         let depth_pipeline = create(
             "HUD model",
             wgpu::BlendState::ALPHA_BLENDING,
             "fs_main",
-            true,
+            Some(true),
         );
         // BlendFunction.INVERT: ONE_MINUS_DST_COLOR, ONE_MINUS_SRC_COLOR,
         // ONE, ZERO.
-        let invert_pipeline = create(
-            "HUD crosshair",
-            wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::OneMinusDst,
-                    dst_factor: wgpu::BlendFactor::OneMinusSrc,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::Zero,
-                    operation: wgpu::BlendOperation::Add,
-                },
+        let invert = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDst,
+                dst_factor: wgpu::BlendFactor::OneMinusSrc,
+                operation: wgpu::BlendOperation::Add,
             },
-            "fs_crosshair",
-            false,
-        );
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::Zero,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
         // BlendFunction.ADDITIVE: ONE, ONE.
         let add = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
             dst_factor: wgpu::BlendFactor::One,
             operation: wgpu::BlendOperation::Add,
         };
-        let additive_pipeline = create(
-            "HUD text highlight",
-            wgpu::BlendState {
-                color: add,
-                alpha: add,
-            },
-            "fs_main",
-            false,
-        );
+        let additive = wgpu::BlendState {
+            color: add,
+            alpha: add,
+        };
         // RenderPipelines.VIGNETTE: ZERO, ONE_MINUS_SRC_COLOR, ZERO, ONE.
-        let vignette_pipeline = create(
-            "HUD vignette",
-            wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Zero,
-                    dst_factor: wgpu::BlendFactor::OneMinusSrc,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Zero,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                },
+        let vignette = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::OneMinusSrc,
+                operation: wgpu::BlendOperation::Add,
             },
-            "fs_main",
-            false,
-        );
-        // RenderPipelines.END_PORTAL: opaque.
-        let end_portal_pipeline = create(
-            "HUD end portal",
-            wgpu::BlendState::REPLACE,
-            "fs_end_portal",
-            false,
-        );
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let flat = |depth| {
+            [
+                create("HUD", wgpu::BlendState::ALPHA_BLENDING, "fs_main", depth),
+                create("HUD crosshair", invert, "fs_crosshair", depth),
+                create("HUD text highlight", additive, "fs_main", depth),
+                create("HUD vignette", vignette, "fs_main", depth),
+                // RenderPipelines.END_PORTAL: opaque.
+                create(
+                    "HUD end portal",
+                    wgpu::BlendState::REPLACE,
+                    "fs_end_portal",
+                    depth,
+                ),
+            ]
+        };
+        let over_depth = cfg!(target_os = "android").then(|| flat(Some(false)));
+        let [
+            pipeline,
+            invert_pipeline,
+            additive_pipeline,
+            vignette_pipeline,
+            end_portal_pipeline,
+        ] = flat(None);
         let capacity = 1 << 16;
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("HUD vertices"),
@@ -2132,6 +2140,7 @@ impl HudRenderer {
             depth_pipeline,
             vignette_pipeline,
             end_portal_pipeline,
+            over_depth,
             group,
             uniform,
             buffer,
@@ -2306,6 +2315,87 @@ impl HudRenderer {
     /// Draw part of the prepared batch, preserving its blend/depth runs.
     /// Consecutive `Blend::Depth` runs with pairwise-disjoint scissor rectangles
     /// share a single cleared depth pass to avoid redundant tile-memory loads on mobile GPUs.
+    /// The runs in as few render passes as the depth-tested ones allow. A tile renderer reads
+    /// the whole target back and writes it out again for each pass, and the panel's item icons
+    /// alternate with their counts: hiding the GUI took the RG DS's stalls while terrain
+    /// loads in the rain from 7 and 10 frames to 3 and 0.
+    #[allow(clippy::too_many_arguments)]
+    fn one_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        runs: &[(std::ops::Range<u32>, Blend)],
+        size: [u32; 2],
+        first: wgpu::LoadOp<wgpu::Color>,
+        over_depth: &[wgpu::RenderPipeline; 5],
+    ) {
+        let flat = [
+            &self.pipeline,
+            &self.invert_pipeline,
+            &self.additive_pipeline,
+            &self.vignette_pipeline,
+            &self.end_portal_pipeline,
+        ];
+        let mut at = 0;
+        while at < runs.len() {
+            let (end, deep) = next_shared_pass(runs, at, self.zoom, size);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("HUD"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: if at == 0 { first } else { wgpu::LoadOp::Load },
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: deep.then_some(
+                    wgpu::RenderPassDepthStencilAttachment {
+                        view: depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    },
+                ),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.group, &[]);
+            pass.set_vertex_buffer(0, self.buffer.slice(..));
+            let whole = [0, 0, size[0], size[1]];
+            let mut clipped = whole;
+            for (range, blend) in &runs[at..end] {
+                let (clip, pipeline) = match *blend {
+                    Blend::Depth(clip) => match clamp_scissor(clip, self.zoom, size) {
+                        Some(rect) => (rect, &self.depth_pipeline),
+                        None => continue,
+                    },
+                    flat_blend => {
+                        let i = match flat_blend {
+                            Blend::Alpha | Blend::Depth(_) => 0,
+                            Blend::Invert => 1,
+                            Blend::Additive => 2,
+                            Blend::Vignette => 3,
+                            Blend::EndPortal => 4,
+                        };
+                        (whole, if deep { &over_depth[i] } else { flat[i] })
+                    }
+                };
+                if clip != clipped {
+                    let [x, y, w, h] = clip;
+                    pass.set_scissor_rect(x, y, w, h);
+                    clipped = clip;
+                }
+                pass.set_pipeline(pipeline);
+                pass.draw(range.clone(), 0..1);
+            }
+            drop(pass);
+            at = end;
+        }
+    }
     pub fn draw_range(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2315,8 +2405,46 @@ impl HudRenderer {
         size: [u32; 2],
         vertices: std::ops::Range<u32>,
     ) {
+        self.draw_over(encoder, target, depth, batch, size, vertices, wgpu::LoadOp::Load);
+    }
+    /// `draw_range`, with what it does first with the target: nothing is drawn, or cleared,
+    /// without vertices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_over(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        batch: &HudBatch,
+        size: [u32; 2],
+        vertices: std::ops::Range<u32>,
+        first: wgpu::LoadOp<wgpu::Color>,
+    ) {
         if vertices.is_empty() || size.contains(&0) {
             return;
+        }
+        if let Some(over_depth) = &self.over_depth
+            && self.pack_text.is_none()
+            && ONE_PASS.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let runs = batch.runs_in(vertices);
+            self.one_pass(encoder, target, depth, &runs, size, first, over_depth);
+            return;
+        }
+        if let wgpu::LoadOp::Clear(_) = first {
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("HUD clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: first,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
         }
         let attachments = [Some(wgpu::RenderPassColorAttachment {
             view: target,
@@ -2421,6 +2549,35 @@ fn rects_overlap(a: [u32; 4], b: [u32; 4]) -> bool {
         && b[1] < a[1].saturating_add(a[3])
 }
 
+/// `one_pass`, or a pass for every change between flat and depth-tested runs (developer A/B).
+static ONE_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub fn set_one_pass(on: bool) {
+    ONE_PASS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The end of the render pass that starts at `runs[at]` when flat and depth-tested runs share
+/// it, and whether it needs a depth buffer: only a depth-tested run over an earlier one of the
+/// pass has to start another, for a clean depth buffer.
+fn next_shared_pass(
+    runs: &[(std::ops::Range<u32>, Blend)],
+    at: usize,
+    zoom: f32,
+    size: [u32; 2],
+) -> (usize, bool) {
+    let mut taken: Vec<[u32; 4]> = Vec::new();
+    for (i, (_, blend)) in runs.iter().enumerate().skip(at) {
+        let Blend::Depth(clip) = *blend else { continue };
+        let Some(rect) = clamp_scissor(clip, zoom, size) else {
+            continue;
+        };
+        if taken.iter().any(|&other| rects_overlap(other, rect)) {
+            return (i, true);
+        }
+        taken.push(rect);
+    }
+    (runs.len(), !taken.is_empty())
+}
+
 /// Partition `runs[at..]` into the next render pass: consecutive `Blend::Depth`
 /// runs with pairwise-disjoint clamped scissors share one depth-cleared pass,
 /// while overlapping depth previews split so each sees a clean depth buffer.
@@ -2464,6 +2621,26 @@ fn next_hud_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn flat_and_depth_runs_share_a_pass_until_two_icons_overlap() {
+        let icon = |at: u32, x: u32| (at..at + 6, Blend::Depth([x, 10, 16, 16]));
+        let runs = vec![
+            (0..6, Blend::Alpha),
+            icon(6, 0),
+            (12..18, Blend::Alpha),
+            icon(18, 20),
+            (24..30, Blend::Invert),
+            // The stack in hand, over the first slot.
+            icon(30, 8),
+            (36..42, Blend::Alpha),
+        ];
+        let size = [640, 480];
+        assert_eq!(next_shared_pass(&runs, 0, 1.0, size), (5, true));
+        assert_eq!(next_shared_pass(&runs, 5, 1.0, size), (7, true));
+        // Off the screen: nothing to test depth for.
+        let runs = vec![(0..6, Blend::Alpha), icon(6, 700)];
+        assert_eq!(next_shared_pass(&runs, 0, 1.0, size), (2, false));
+    }
     #[test]
     fn inset_only_moves_the_information_overlay_not_controls_or_viewport() {
         let mut batch = HudBatch::new([1280, 720]);

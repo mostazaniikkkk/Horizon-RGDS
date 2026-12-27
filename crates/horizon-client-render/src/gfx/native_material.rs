@@ -52,8 +52,8 @@ fn horizon_material_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color
     let sky = f32(light.x);
     let light_norm = min(vec2(block, sky) / 240.0, vec2(1.0));
     let pos = horizon_vertex_move(VertexInput(position + origin, uv,
-        horizon_sprite_material(layer & 0x7fffu), light_norm, vec4(color.rgb, 1.0), face, u32(fluid),
-        position, horizon_sprite_tags(layer & 0x7fffu), emission));
+        horizon_sprite_material(layer & 0x1fffu), light_norm, vec4(color.rgb, 1.0), face, u32(fluid),
+        position, horizon_sprite_tags(layer & 0x1fffu), emission));
     var out: HorizonMaterialOut;
     out.clip = horizon_terrain_globals.view_proj * vec4(pos, 1.0);
     out.uv = uv;
@@ -91,7 +91,7 @@ fn horizon_material_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color
 @group(3) @binding(13) var horizon_pbr_specular: texture_2d_array<f32>;
 fn horizon_block_sprite(uv: vec2<f32>, layer: u32, lod: f32) -> vec4<f32> {
     let s = horizon_terrain_sprite_sampler;
-    let idx = layer & 0x7fffu;
+    let idx = layer & 0x1fffu;
     let l = i32(idx % horizon_terrain_SPRITE_SPLIT);
     switch idx / horizon_terrain_SPRITE_SPLIT {
         case 0u: { return textureSampleLevel(horizon_terrain_sprites, s, uv, l, lod); }
@@ -127,8 +127,8 @@ fn horizon_block_pbr(uv: vec2<f32>, layer: u32, lod: f32, map: u32) -> vec4<f32>
     return textureSampleLevel(horizon_pbr_specular, s, uv, i32(layer), l);
 }
 fn horizon_material_color(in: HorizonMaterialOut, translucent: bool) -> vec4<f32> {
-    let albedo = horizon_terrain_sprite(in.uv, in.layer & 0x7fffu);
-    horizon_block_layer = in.layer & 0x7fffu;
+    let albedo = horizon_terrain_sprite(in.uv, horizon_terrain_stalk_layer(in.layer, in.uv.y));
+    horizon_block_layer = horizon_terrain_stalk_layer(in.layer, in.uv.y);
     // The mip level of this point in the terrain sprite atlas: its own texels, as the sampler would pick.
     let texels = in.uv * horizon_block_sprite_size();
     let footprint = max(dot(dpdx(texels), dpdx(texels)), dot(dpdy(texels), dpdy(texels)));
@@ -139,8 +139,8 @@ fn horizon_material_color(in: HorizonMaterialOut, translucent: bool) -> vec4<f32
     let tangent = horizon_material_tangent(in.position, in.uv, normal);
     let colored_light = horizon_terrain_native_colored_light(in.position);
     return material(MaterialInput(albedo, in.tint, in.light, in.lightmap, in.position, in.uv,
-        translucent, horizon_sprite_tags(in.layer & 0x7fffu),
-        horizon_sprite_material(in.layer & 0x7fffu), in.clip.xy / frame.resolution,
+        translucent, horizon_sprite_tags(horizon_terrain_stalk_layer(in.layer, in.uv.y)),
+        horizon_sprite_material(horizon_terrain_stalk_layer(in.layer, in.uv.y)), in.clip.xy / frame.resolution,
         in.face, fluid, in.emission, normal, tangent, colored_light, 0.0)).color;
 }
 @fragment fn horizon_material_fs_solid(in: HorizonMaterialOut) -> @location(0) vec4<f32> {

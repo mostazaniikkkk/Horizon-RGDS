@@ -11,10 +11,9 @@ early, vertical sync with frames sent from a thread of their own, and shaders ca
 
 **Extras, off by default.** Light aim assist in single player, and distant mobs animated less often.
 
-**State: work in progress.** The aim is to never go below 30 fps on screen. In the last measured build (two screens, clouds
-on, render distance 8) no frame of a walk in the rain did (0 of 635), but flying in the rain still had a few (3 of 609) and
-an open sea full of seagrass stayed close to the limit. The source is slightly ahead of that build: its latest fix, for that
-sea, has not been measured on the console yet.
+**State: playable.** The aim is to never go below 30 fps on screen. In the current build (two screens, clouds on, render
+distance 8), walking, flying and loading new terrain, in the sun and in the rain, 2 of 5364 frames on screen did. The heaviest
+view found, looking down at a sea full of seagrass in the rain, was measured only in the build before it: 3 of 695 frames.
 
 You need your own copy of Minecraft: Java Edition; no game files are included. Build it as in the [build guide](docs/android.md),
 for `arm64-v8a` only. The in-app updater and the download links below lead to the original project's releases, not to this

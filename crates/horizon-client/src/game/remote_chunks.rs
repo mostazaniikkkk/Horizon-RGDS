@@ -282,6 +282,10 @@ impl Game<'_> {
             }
         };
         let (x, z) = (p.x, p.z);
+        // Back before it was let go of: it is replaced instead.
+        if let Some(r) = self.remote.as_mut() {
+            r.leaving.remove(&(x, z));
+        }
         let replaced_column = self.world.chunks.contains_key(&(x, z));
         self.streaming.insert_remote(&mut self.world, chunk);
         if replaced_column {

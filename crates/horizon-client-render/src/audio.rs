@@ -448,6 +448,7 @@ impl Backend for MixerBackend {
             std::thread::Builder::new()
                 .name("sound decoder".into())
                 .spawn(move || {
+                    horizon_threads::aside_current();
                     for job in receive {
                         // Queued twice before the first decode finished (or main-thread try_lock missed).
                         let cached = cache.lock().ok().and_then(|mut c| c.get(&job.key));

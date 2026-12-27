@@ -257,3 +257,59 @@ fn benchmark_padded_reuse() {
         }
     }
 }
+
+/// Tall seagrass on uneven ground, as an ocean has it: its halves join (`merge::halves`).
+#[test]
+#[ignore = "requires prepared 26.3 resources (.local/horizon-client/26.3)"]
+fn a_seagrass_field_joins_its_halves() {
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3");
+    let assets = Assets::load(&root).unwrap();
+    let facts = BlockFacts::load(&root, assets.registry).unwrap();
+    let biomes = Biomes::load(&root).unwrap();
+    let render = assets.reload(&root).unwrap();
+    let visibility = crate::models::load_visibility(&root, assets.registry).unwrap();
+    let tables = MeshTables::new(&assets, &render, &facts, visibility.clone()).unwrap();
+    let state = |name: &str| assets.registry.default_state(name).unwrap().0;
+    let (gravel, water) = (state("minecraft:gravel"), state("minecraft:water"));
+    // The lower half is the default state, after the upper one.
+    let lower = state("minecraft:tall_seagrass");
+    let mut chunk = Chunk::empty(0, 0);
+    for (x, z) in (0..256).map(|i| (i % 16, i / 16)) {
+        let ground = 3 + (x / 5 + z / 3) % 3;
+        for y in 0..16 {
+            let plant = (x * 7 + z * 5) % 3 == 0;
+            let block = match y - ground {
+                ..=0 => gravel,
+                1 if plant => lower,
+                2 if plant => lower - 1,
+                _ => water,
+            };
+            chunk.set(x, MIN_Y + y, z, block);
+        }
+    }
+    let mut region = [[None; 3]; 3];
+    region[1][1] = Some(&chunk);
+    let mut mesher = Mesher {
+        nether_shading: false,
+        shader_pack_lighting: false,
+        assets: &assets,
+        render: &render,
+        tables: &tables,
+        biomes: &biomes,
+        visibility,
+        zoom: BiomeZoom::new(0),
+        blend_radius: 0,
+        smooth_lighting: true,
+        cutout_leaves: true,
+    };
+    let mut solid = mesher.mesh(&region, 0).solid;
+    let plants = |solid: &[TerrainVertex]| {
+        let quads = solid.as_chunks::<4>().0.iter();
+        quads.filter(|q| q[0].layer & OPAQUE_LAYER == 0).count()
+    };
+    let before = plants(&solid);
+    merge::halves(&mut solid);
+    println!("{before} -> {}", plants(&solid));
+    assert!(plants(&solid) * 5 < before * 4);
+}

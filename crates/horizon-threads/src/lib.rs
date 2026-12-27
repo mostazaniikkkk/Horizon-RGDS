@@ -322,28 +322,45 @@ fn behind() -> bool {
 }
 
 /// Android: the calling thread draws, or a frame waits for it. Ahead of the server thread,
-/// which starts at the same level as the render thread. Whether the OS took it.
+/// which starts at the same level as the render thread. The threads it starts from now on do
+/// not keep its level: a sound decoder that did took a core for 50 ms at a time. Whether the
+/// OS took it.
 pub fn drawing_current() -> bool {
     #[cfg(target_os = "android")]
-    // SAFETY: sets the calling thread's own nice value; no pointers.
-    unsafe {
-        libc::setpriority(libc::PRIO_PROCESS as _, 0, -16) == 0
+    {
+        let param = libc::sched_param { sched_priority: 0 };
+        // SAFETY: these set the calling thread's own policy and nice value (pid 0, who 0);
+        // `param` lives across the call.
+        unsafe {
+            libc::sched_setscheduler(0, libc::SCHED_NORMAL | libc::SCHED_RESET_ON_FORK, &param);
+            libc::setpriority(libc::PRIO_PROCESS as _, 0, -16) == 0
+        }
     }
     #[cfg(not(target_os = "android"))]
     false
 }
 
-/// Android: the server thread, behind the threads that draw. It starts from the render
-/// thread and would keep its level, and so would the threads it starts. Elsewhere this is
+/// Android: the server thread, and the threads it starts, `aside_current`. Elsewhere this is
 /// `favour_current`.
 pub fn serving_current() -> bool {
     #[cfg(target_os = "android")]
-    // SAFETY: sets the calling thread's own nice value; no pointers.
-    unsafe {
-        libc::setpriority(libc::PRIO_PROCESS as _, 0, -8) == 0
-    }
+    return aside_current();
     #[cfg(not(target_os = "android"))]
     favour_current()
+}
+
+/// Android: a little behind ordinary threads, for steady work no frame waits for. The Mali's
+/// driver finds memory for the GPU in the middle of a frame on a kernel thread of ordinary
+/// level, up to 450 times: whatever keeps that one from a core keeps the GPU standing.
+/// Nothing elsewhere. Whether the OS took it.
+pub fn aside_current() -> bool {
+    #[cfg(target_os = "android")]
+    // SAFETY: sets the calling thread's own nice value; no pointers.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS as _, 0, 4) == 0
+    }
+    #[cfg(not(target_os = "android"))]
+    false
 }
 
 #[cfg(target_os = "linux")]

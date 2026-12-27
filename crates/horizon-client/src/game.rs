@@ -16423,7 +16423,7 @@ impl Game<'_> {
         // The loading screen's chunk map fills ring by ring, as vanilla's.
         self.streaming.loading =
             self.options.execution_role.is_client() && self.loading_reason().is_some();
-        self.tick_pregen();
+        horizon_client::spans::time("pregen", || self.tick_pregen());
         // A headless game has nothing to draw sections with: like a server's, they aren't
         // meshed while it has no renderer.
         if self.options.headless {
@@ -16437,9 +16437,9 @@ impl Game<'_> {
         let (uploads, unloaded) =
             horizon_client::spans::time("streaming", || self.streaming.update(&mut self.world));
         self.streaming.extra.truncate(areas);
-        self.spawn_fresh_chunks();
+        horizon_client::spans::time("fresh_chunks", || self.spawn_fresh_chunks());
         // Before the unloaded chunks' block entities are written and dropped.
-        self.native_chunks_changed(&unloaded);
+        horizon_client::spans::time("native_chunks", || self.native_chunks_changed(&unloaded));
         if let Some(lod) = &mut self.lod {
             self.lod_observe
                 .extend(uploads.iter().map(|(key, _)| (key.0, key.2)));
@@ -16589,10 +16589,12 @@ impl Game<'_> {
                     self.pending_uploads_sorted_center = None;
                 }
                 if !spent.is_empty() {
-                    self.streaming.free(spent);
+                    horizon_client::spans::time("free_meshes", || self.streaming.free(spent));
                 }
             }
-            renderer.remove_columns(unloaded.iter().map(|c| (c.x, c.z)));
+            horizon_client::spans::time("remove_columns", || {
+                renderer.remove_columns(unloaded.iter().map(|c| (c.x, c.z)));
+            });
             if let (Some(lod), Some(player)) = (&mut self.lod, &self.player) {
                 let lod_distance =
                     horizon_client::graphics::lod_distance_capped(far_distance, &renderer.info);

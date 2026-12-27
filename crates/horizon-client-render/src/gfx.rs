@@ -5615,16 +5615,7 @@ impl Renderer {
                 self.hidden_out[i as usize] = true;
                 continue;
             }
-            // Far boxes cover few pixels: only the largest ones (they come first) pay there.
-            let far = (origin + Vec3::splat(8.0) - eye).abs().max_element();
-            let kept = if far < 40.0 {
-                16
-            } else if far < 72.0 {
-                8
-            } else {
-                4
-            };
-            for b in self.sections.get(v.slot).boxes.iter().take(kept) {
+            for b in self.sections.get(v.slot).boxes.iter() {
                 let [x0, y0, z0, x1, y1, z1] = b.map(f32::from);
                 self.hidden.cover(
                     view_proj,
@@ -6701,6 +6692,9 @@ impl Renderer {
     /// `checks`: the error scopes of a scaled screenshot's frame, checked before its PNG is written.
     fn draw_frame(&mut self, frame: &Frame, checks: Option<GpuChecks>) -> Result<bool> {
         self.arena.trim();
+        if cfg!(target_os = "android") {
+            self.arena.keep_ahead(&self.device);
+        }
         self.compact_arena();
         self.sorted_indices.trim();
         if let Some(flat) = &mut self.flat {
@@ -9307,9 +9301,15 @@ impl Renderer {
                 pass.set_bind_group(1, &self.cloud_group, &[]);
                 pass.set_vertex_buffer(0, self.cloud_buffer.slice(..));
                 let merged = self.merged_clouds.as_ref().filter(|_| merge_clouds);
+                let runs = match merged {
+                    Some(_) => self.cloud_mesh.visible_quads(&view_proj),
+                    None => std::iter::once(0..cloud_quads).collect(),
+                };
                 for pipeline in merged.map_or(std::slice::from_ref(&self.cloud_pipeline), |p| p) {
                     pass.set_pipeline(pipeline);
-                    pass.draw_indexed(0..cloud_quads * 6, 0, 0..1);
+                    for run in &runs {
+                        pass.draw_indexed(run.start * 6..run.end * 6, 0, 0..1);
+                    }
                 }
             }
             // LevelRenderer.executeClassicTransparency: weather after translucent
@@ -9693,14 +9693,18 @@ impl Renderer {
                 format: Some(self.config.format.remove_srgb_suffix()),
                 ..Default::default()
             });
-            top_screen::clear_panel(&mut encoder, &panel_view);
-            self.hud.draw_range(
+            let vertices = hud_end..frame.hud.vertices.len() as u32;
+            if vertices.is_empty() {
+                top_screen::clear_panel(&mut encoder, &panel_view);
+            }
+            self.hud.draw_over(
                 &mut encoder,
                 &panel_view,
                 &self.depth,
                 frame.hud,
                 [self.config.width, self.config.height],
-                hud_end..frame.hud.vertices.len() as u32,
+                vertices,
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
             );
         }
         if culling && let Some(cull) = &mut self.cull {

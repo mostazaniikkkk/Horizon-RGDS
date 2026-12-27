@@ -527,11 +527,11 @@ impl MeshTables {
         facts: &BlockFacts,
         visibility: FaceVisibility,
     ) -> crate::Result<Self> {
-        // Terrain vertices keep the sprite layer below `OPAQUE_LAYER`.
+        // Terrain vertices keep the sprite layer below their flags.
         let layers = render.sprite_layers.values().max().map_or(0, |l| l + 1);
-        if layers > u32::from(OPAQUE_LAYER) {
+        if layers > u32::from(BELOW_NEXT) {
             return Err(
-                format!("{layers} block sprites, terrain vertices index {OPAQUE_LAYER}").into(),
+                format!("{layers} block sprites, terrain vertices index {BELOW_NEXT}").into(),
             );
         }
         let layer = |name: &str| -> crate::Result<u16> {
@@ -882,6 +882,13 @@ pub(crate) struct MeshScratch {
 mod reuse_tests;
 /// Set on a terrain vertex's sprite layer when its texture alpha must be ignored.
 pub const OPAQUE_LAYER: u16 = 1 << 15;
+/// Set on a joined stalk's (`merge::stalks`) whose blocks under the top one have the sprite
+/// of the layer before its own (tall seagrass), or of the next (kelp).
+pub const BELOW_PREVIOUS: u16 = 1 << 14;
+pub const BELOW_NEXT: u16 = 1 << 13;
+/// Both: as `BELOW_PREVIOUS`, and its lowest block darkens evenly to `merge::FOOT` at its
+/// foot, the ground's ambient occlusion on tall seagrass.
+pub const BELOW_SHADED: u16 = BELOW_PREVIOUS | BELOW_NEXT;
 /// The bits of `TerrainVertex::color`'s alpha byte that hold how brightly its face shines
 /// in HDR output (`gfx/hdr.rs`): 15 minus the tier, plus 4 for one that shines all over
 /// (`WHOLE`), so the usual 0xFF means none. The byte's high nibble carries the quad's face
@@ -1259,6 +1266,8 @@ impl Mesher<'_> {
         }
         if merge::on() {
             merge::faces(&mut out.solid);
+            merge::stalks(&mut out.solid);
+            merge::halves(&mut out.solid);
             if merge::one_surface(&out.translucent) {
                 merge::faces(&mut out.translucent);
             }

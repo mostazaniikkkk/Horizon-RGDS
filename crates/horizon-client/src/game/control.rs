@@ -13,6 +13,7 @@ use winit::{event::MouseButton, keyboard::KeyCode};
 const HELP: &[&str] = &[
     "sky-order early|late           A/B vanilla sky ordering on supported Android Vulkan devices",
     "merge on|off                   A/B joining equal block faces, in sections meshed from now on",
+    "hud-pass on|off               A/B the interface in one render pass",
     "latency 1..4                   A/B the frames the RG DS queues for the screen",
     "g52|hidden|sender on|off      A/B the RG DS's own terrain shader, hidden sections, sending thread",
     "spikes MS|off                 log what each frame slower than MS spent its time on",
@@ -375,6 +376,14 @@ impl Game<'_> {
                     .ok_or("latency 1..4")?;
                 let r = self.renderer.as_mut().ok_or("no renderer")?;
                 r.set_console_latency(frames);
+                ok()
+            }
+            "hud-pass" => {
+                horizon_client::hud::set_one_pass(match arg(1)? {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("hud-pass on|off".into()),
+                });
                 ok()
             }
             "merge" => {
